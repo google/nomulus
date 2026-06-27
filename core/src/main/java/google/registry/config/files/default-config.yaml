@@ -527,6 +527,9 @@ misc:
   # newly created and deleted domains in DomainWatcherAction.
   domainWatcherTlds: []
 
+  # Secret key used to sign EPP session cookies (SESSION_INFO).
+  sessionSecret: "default-unsigned-session-secret-key-placeholder"
+
 beam:
   # The default region to run Apache Beam (Cloud Dataflow) jobs in.
   defaultJobRegion: us-central1

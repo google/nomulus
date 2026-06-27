@@ -256,6 +256,7 @@ public class RegistryConfigSettings {
     public List<String> spec11BccEmailAddresses;
     public int transientFailureRetries;
     public List<String> domainWatcherTlds;
+    public String sessionSecret;
   }
 
   /** Configuration options for the registry tool. */
