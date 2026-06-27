@@ -28,7 +28,6 @@ import static google.registry.bsa.persistence.Queries.queryBsaLabelByLabels;
 import static google.registry.bsa.persistence.Queries.queryBsaUnblockableDomainByLabels;
 import static google.registry.bsa.persistence.Queries.queryMissedRegisteredUnblockables;
 import static google.registry.bsa.persistence.Queries.queryNewlyCreatedDomains;
-import static google.registry.bsa.persistence.Queries.queryUnblockablesByNames;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.createTlds;
@@ -42,7 +41,6 @@ import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.plusHours;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import google.registry.bsa.api.UnblockableDomain;
 import google.registry.bsa.persistence.BsaUnblockableDomain.Reason;
 import google.registry.bsa.persistence.Queries.DomainLifeSpan;
@@ -213,41 +211,6 @@ class QueriesTest {
                             .map(BsaUnblockableDomain::toVkey)
                             .collect(toImmutableList())))
         .containsExactly(BsaUnblockableDomain.vKey("label3", "app"));
-  }
-
-  private void setupUnblockableDomains() {
-    tm().transact(
-            () ->
-                tm().insertAll(
-                        ImmutableList.of(
-                            new BsaLabel("a", fakeClock.now()),
-                            new BsaLabel("b", fakeClock.now()))));
-    BsaUnblockableDomain a1 = new BsaUnblockableDomain("a", "tld1", Reason.RESERVED);
-    BsaUnblockableDomain b1 = new BsaUnblockableDomain("b", "tld1", Reason.REGISTERED);
-    BsaUnblockableDomain a2 = new BsaUnblockableDomain("a", "tld2", Reason.REGISTERED);
-    tm().transact(() -> tm().insertAll(ImmutableList.of(a1, b1, a2)));
-  }
-
-  @Test
-  void queryUnblockablesByNames_singleName_found() {
-    setupUnblockableDomains();
-    assertThat(tm().transact(() -> queryUnblockablesByNames(ImmutableSet.of("a.tld1"))))
-        .containsExactly("a.tld1");
-  }
-
-  @Test
-  void queryUnblockablesByNames_singleName_notFound() {
-    setupUnblockableDomains();
-    assertThat(tm().transact(() -> queryUnblockablesByNames(ImmutableSet.of("c.tld3")))).isEmpty();
-  }
-
-  @Test
-  void queryUnblockablesByNames_multipleNames() {
-    setupUnblockableDomains();
-    assertThat(
-            tm().transact(
-                    () -> queryUnblockablesByNames(ImmutableSet.of("a.tld1", "b.tld1", "c.tld3"))))
-        .containsExactly("a.tld1", "b.tld1");
   }
 
   @Test
