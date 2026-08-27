@@ -161,6 +161,12 @@ public class DelegatingReplicaJpaTransactionManager implements JpaTransactionMan
   }
 
   @Override
+  public void afterCommit(Runnable callback) {
+    assertInTransaction();
+    getReplica().afterCommit(callback);
+  }
+
+  @Override
   public void insert(Object entity) {
     getReplica().insert(entity);
   }

@@ -37,6 +37,7 @@ public class CreateAutoTimestamp extends ImmutableObject implements UnsafeSerial
   public void setTimestamp() {
     if (creationTime == null) {
       creationTime = tm().getTxTime();
+      hashCode = null;
     }
   }
 

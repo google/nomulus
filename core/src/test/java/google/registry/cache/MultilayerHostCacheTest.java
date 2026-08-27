@@ -16,7 +16,11 @@ package google.registry.cache;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
+import static google.registry.testing.DatabaseHelper.persistDeletedHost;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -27,6 +31,7 @@ import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationT
 import google.registry.testing.DatabaseHelper;
 import google.registry.testing.FakeClock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,12 +40,15 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 /** Tests for {@link MultilayerHostCache}. */
 public class MultilayerHostCacheTest {
 
+  private static final Instant START_TIME = Instant.parse("2025-01-01T00:00:00Z");
+
+  private final FakeClock clock = new FakeClock(START_TIME);
+
   @RegisterExtension
   final JpaIntegrationTestExtension jpa =
-      new JpaTestExtensions.Builder().buildIntegrationTestExtension();
+      new JpaTestExtensions.Builder().withClock(clock).buildIntegrationTestExtension();
 
   private final SimplifiedJedisClient jedisClient = mock(SimplifiedJedisClient.class);
-  private final FakeClock clock = new FakeClock();
   private final CacheMetrics cacheMetrics = mock(CacheMetrics.class);
   private MultilayerHostCache cache;
 
@@ -89,12 +97,65 @@ public class MultilayerHostCacheTest {
     Host host =
         persistActiveHost("ns1.example.tld")
             .asBuilder()
-            .setDeletionTime(clock.now().plus(Duration.ofDays(1)))
+            .setDeletionTime(START_TIME.plus(Duration.ofDays(1)))
             .build();
     when(jedisClient.get(Host.class, host.getRepoId())).thenReturn(Optional.of(host));
     assertThat(cache.loadByRepoId(host.getRepoId())).hasValue(host);
 
     clock.advanceBy(Duration.ofDays(2));
     assertThat(cache.loadByRepoId(host.getRepoId())).isEmpty();
+  }
+
+  @Test
+  void testLoad_softDeletedHostFromDatabase_doesNotPersistToValkeyOrLocalCache() {
+    Host deletedHost = persistDeletedHost("ns1.deleted.tld", START_TIME.minus(Duration.ofDays(1)));
+    assertThat(cache.loadByRepoId(deletedHost.getRepoId())).isEmpty();
+
+    verify(jedisClient).get(Host.class, deletedHost.getRepoId());
+    verify(jedisClient, never()).set(any());
+    verify(cacheMetrics).recordLookup("Host", CacheMetrics.CacheHitType.MISS);
+
+    // Second lookup must not hit localCache for a soft-deleted host.
+    clearInvocations(jedisClient, cacheMetrics);
+    assertThat(cache.loadByRepoId(deletedHost.getRepoId())).isEmpty();
+    verify(jedisClient).get(Host.class, deletedHost.getRepoId());
+    verify(jedisClient, never()).set(any());
+    verify(cacheMetrics).recordLookup("Host", CacheMetrics.CacheHitType.MISS);
+  }
+
+  @Test
+  void testLoad_exactDeletionTimeBoundary_treatedAsDeletedAndNotCached() {
+    Host deletedAtNow = persistDeletedHost("ns1.exact.tld", START_TIME);
+    assertThat(cache.loadByRepoId(deletedAtNow.getRepoId())).isEmpty();
+
+    verify(jedisClient).get(Host.class, deletedAtNow.getRepoId());
+    verify(jedisClient, never()).set(any());
+    verify(cacheMetrics).recordLookup("Host", CacheMetrics.CacheHitType.MISS);
+  }
+
+  @Test
+  void testLoad_pendingDeleteHost_localCacheExpiresAtDeletionTime() {
+    Instant deletionTime = START_TIME.plus(Duration.ofMinutes(10));
+    Host pendingDelete = persistDeletedHost("ns1.pending.tld", deletionTime);
+    assertThat(cache.loadByRepoId(pendingDelete.getRepoId())).hasValue(pendingDelete);
+    verify(jedisClient)
+        .set(
+            new SimplifiedJedisClient.JedisResource<>(
+                pendingDelete.getRepoId(), pendingDelete, deletionTime));
+
+    // Before deletionTime (5m < 10m): served from localCache.
+    clearInvocations(jedisClient, cacheMetrics);
+    clock.advanceBy(Duration.ofMinutes(5));
+    assertThat(cache.loadByRepoId(pendingDelete.getRepoId())).hasValue(pendingDelete);
+    verify(cacheMetrics).recordLookup("Host", CacheMetrics.CacheHitType.LOCAL);
+    verifyNoMoreInteractions(jedisClient);
+
+    // At exact deletionTime (10m): localCache entry has expired and falls through to Valkey/DB.
+    clearInvocations(jedisClient, cacheMetrics);
+    clock.advanceBy(Duration.ofMinutes(5));
+    assertThat(cache.loadByRepoId(pendingDelete.getRepoId())).isEmpty();
+    verify(jedisClient).get(Host.class, pendingDelete.getRepoId());
+    verify(jedisClient, never()).set(any());
+    verify(cacheMetrics).recordLookup("Host", CacheMetrics.CacheHitType.MISS);
   }
 }

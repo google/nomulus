@@ -33,12 +33,18 @@ import static google.registry.util.DateTimeUtils.minusMonths;
 import static google.registry.util.DateTimeUtils.minusYears;
 import static google.registry.util.DateTimeUtils.plusDays;
 import static google.registry.util.DateTimeUtils.plusYears;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.gson.JsonObject;
+import google.registry.cache.CacheMetrics;
+import google.registry.cache.MultilayerDomainCache;
+import google.registry.cache.SimplifiedJedisClient;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.domain.Period;
@@ -48,11 +54,14 @@ import google.registry.model.host.Host;
 import google.registry.model.registrar.Registrar;
 import google.registry.model.reporting.HistoryEntry;
 import google.registry.model.tld.Tld;
+import google.registry.model.tld.Tld.ExpiryAccessPeriodMode;
 import google.registry.rdap.RdapMetrics.EndpointType;
 import google.registry.rdap.RdapMetrics.SearchType;
 import google.registry.rdap.RdapMetrics.WildcardType;
 import google.registry.rdap.RdapSearchResults.IncompletenessWarningType;
 import google.registry.request.Action;
+import google.registry.testing.FakeResponse;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,11 +71,20 @@ import org.junit.jupiter.api.Test;
 /** Unit tests for {@link RdapDomainAction}. */
 class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
 
+  private static final Instant START_TIME = Instant.parse("2000-01-01T00:00:00Z");
+
   RdapDomainActionTest() {
     super(RdapDomainAction.class);
   }
 
+  @Override
+  protected RdapDomainAction createAction() {
+    return new RdapDomainAction(Duration.ofDays(10));
+  }
+
   private Host host1;
+  private Domain domainDeleted;
+  private Domain domainIdn;
 
   @BeforeEach
   void beforeEach() {
@@ -91,7 +109,7 @@ class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
     Host hostDodo2 =
         makeAndPersistHost(
             "ns2.dodo.lol", "bad:f00d:cafe:0:0:0:15:beef", minusYears(clock.now(), 2));
-    Domain domainDeleted =
+    domainDeleted =
         persistResource(
             makeDomain("dodo.lol", host1, hostDodo2, registrarLol)
                 .asBuilder()
@@ -104,12 +122,13 @@ class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
     Registrar registrarIdn =
         persistResource(makeRegistrar("idnregistrar", "IDN Registrar", Registrar.State.ACTIVE));
     persistResources(makeRegistrarPocs(registrarIdn));
-    persistResource(
-        makeDomain("cat.みんな", host1, host2, registrarIdn)
-            .asBuilder()
-            .setCreationTimeForTest(minusYears(clock.now(), 3))
-            .setCreationRegistrarId("TheRegistrar")
-            .build());
+    domainIdn =
+        persistResource(
+            makeDomain("cat.みんな", host1, host2, registrarIdn)
+                .asBuilder()
+                .setCreationTimeForTest(minusYears(START_TIME, 3))
+                .setCreationRegistrarId("TheRegistrar")
+                .build());
 
     // 1.tld
     createTld("1.tld");
@@ -471,6 +490,614 @@ class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
         .getAsJsonArray("notices")
         .add(RdapTestHelper.GSON.toJsonTree(expectedBsaNotice));
     assertAboutJson().that(actuaResponse).isEqualTo(expectedErrorResponse);
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  private static ImmutableMap<String, Object> expectedXapNotice() {
+    return ImmutableMap.of(
+        "description",
+        ImmutableList.of(
+            "This domain is currently available for registration in the Expiry Access Period"),
+        "title",
+        "Expiry Access Period");
+  }
+
+  private JsonObject generateExpectedXapError(String domainName) {
+    JsonObject expectedErrorResponse =
+        generateExpectedJsonError(domainName + " in Expiry Access Period", 404);
+    expectedErrorResponse
+        .getAsJsonArray("notices")
+        .add(RdapTestHelper.GSON.toJsonTree(expectedXapNotice()));
+    return expectedErrorResponse;
+  }
+
+  private JsonObject generateExpectedBsaError(String domainName) {
+    ImmutableMap<?, ?> expectedBsaNotice =
+        ImmutableMap.of(
+            "description",
+            ImmutableList.of("This name has been blocked by a GlobalBlock service"),
+            "title",
+            "Blocked Domain",
+            "links",
+            ImmutableList.of(
+                ImmutableMap.of(
+                    "href",
+                    "https://brandsafetyalliance.co",
+                    "rel",
+                    "alternate",
+                    "type",
+                    "text/html",
+                    "value",
+                    "https://example.tld/rdap/domain/" + domainName)));
+    JsonObject expectedErrorResponse =
+        generateExpectedJsonError(domainName + " blocked by BSA", 404);
+    expectedErrorResponse
+        .getAsJsonArray("notices")
+        .add(RdapTestHelper.GSON.toJsonTree(expectedBsaNotice));
+    return expectedErrorResponse;
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    JsonObject actualResponse = generateActualJson("dodo.lol");
+    assertAboutJson().that(actualResponse).isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+    verify(rdapMetrics)
+        .updateMetrics(
+            RdapMetrics.RdapMetricInformation.builder()
+                .setEndpointType(EndpointType.DOMAIN)
+                .setSearchType(SearchType.NONE)
+                .setWildcardType(WildcardType.INVALID)
+                .setPrefixLength(0)
+                .setIncludeDeleted(false)
+                .setRegistrarSpecified(false)
+                .setRole(RdapAuthorization.Role.PUBLIC)
+                .setRequestMethod(Action.Method.GET)
+                .setStatusCode(404)
+                .setIncompletenessWarningType(IncompletenessWarningType.COMPLETE)
+                .setProcessingTime(0L)
+                .build());
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_headRequest_returns404WithEmptyBody() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    assertThat(generateHeadPayload("dodo.lol")).isEmpty();
+    assertThat(response.getStatus()).isEqualTo(404);
+    verify(rdapMetrics)
+        .updateMetrics(
+            RdapMetrics.RdapMetricInformation.builder()
+                .setEndpointType(EndpointType.DOMAIN)
+                .setSearchType(SearchType.NONE)
+                .setWildcardType(WildcardType.INVALID)
+                .setPrefixLength(0)
+                .setIncludeDeleted(false)
+                .setRegistrarSpecified(false)
+                .setRole(RdapAuthorization.Role.PUBLIC)
+                .setRequestMethod(Action.Method.HEAD)
+                .setStatusCode(404)
+                .setIncompletenessWarningType(IncompletenessWarningType.COMPLETE)
+                .setProcessingTime(0L)
+                .build());
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_alsoBlockedByBsa_returnsBsaNoticeNotXap() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .setBsaEnrollStartTime(Optional.of(START_INSTANT))
+            .build());
+    persistBsaLabel("dodo");
+    JsonObject actualResponse = generateActualJson("dodo.lol");
+    assertAboutJson().that(actualResponse).isEqualTo(generateExpectedBsaError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDeletedDomainOutsideXapAndAgpDeleted_blockedByBsa_returnsBsaNotice() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .setBsaEnrollStartTime(Optional.of(START_INSTANT))
+            .build());
+    persistBsaLabel("dodo");
+
+    // 1. Deleted outside XAP window (> 10d ago)
+    persistResource(domainDeleted.asBuilder().setDeletionTime(minusDays(START_TIME, 15)).build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedBsaError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+
+    // 2. Deleted during AGP
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setCreationTimeForTest(minusDays(START_TIME, 2))
+            .setDeletionTime(minusDays(START_TIME, 1))
+            .build());
+    response = new FakeResponse();
+    action.response = response;
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedBsaError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_deletedOutsideXapWindow_loggedInAsAdmin_includeDeleted() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(domainDeleted.asBuilder().setDeletionTime(minusDays(START_TIME, 15)).build());
+    loginAsAdmin();
+    action.includeDeletedParam = Optional.of(true);
+    JsonObject actualResponse = generateActualJson("dodo.lol");
+    assertThat(response.getStatus()).isEqualTo(200);
+    assertThat(actualResponse.get("ldhName").getAsString()).isEqualTo("dodo.lol");
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_withMultilayerDomainCache_remoteHitAndDbFallback() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    SimplifiedJedisClient jedisClient = mock(SimplifiedJedisClient.class);
+    CacheMetrics cacheMetrics = mock(CacheMetrics.class);
+    Duration xapLength = Duration.ofDays(10);
+    action.domainCache = new MultilayerDomainCache(jedisClient, clock, cacheMetrics, xapLength);
+
+    // 1. Valkey miss falls back to DB, returns XAP 404, and warms Valkey.
+    when(jedisClient.get(Domain.class, "dodo.lol")).thenReturn(Optional.empty());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+    verify(jedisClient)
+        .set(
+            new SimplifiedJedisClient.JedisResource<>(
+                "dodo.lol", domainDeleted, domainDeleted.getDeletionTime().plus(xapLength)));
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.MISS);
+
+    // 2. Subsequent query hits Valkey REMOTE (not localCache) and still returns XAP 404.
+    when(jedisClient.get(Domain.class, "dodo.lol")).thenReturn(Optional.of(domainDeleted));
+    response = new FakeResponse();
+    action.response = response;
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.REMOTE);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_deletedOutsideXapWindow_notFound() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(domainDeleted.asBuilder().setDeletionTime(minusDays(START_TIME, 15)).build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_deletedDuringAgp_notFound() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setCreationTimeForTest(minusDays(START_TIME, 2))
+            .setDeletionTime(minusDays(START_TIME, 1))
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_loggedInAsAdmin_includeDeleted() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    loginAsAdmin();
+    action.includeDeletedParam = Optional.of(true);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(
+            addDomainBoilerplateNotices(
+                jsonFileBuilder()
+                    .addDomain("dodo.lol", "9-LOL")
+                    .addNameserver("ns1.cat.lol", "2-ROID")
+                    .addNameserver("ns2.dodo.lol", "7-ROID")
+                    .addRegistrar("Yes Virginia <script>")
+                    .load("rdap_domain_deleted.json")));
+    assertThat(response.getStatus()).isEqualTo(200);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_atDeletionTimeExact_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(domainDeleted.asBuilder().setDeletionTime(START_TIME).build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_exactExpiry_returnsStandard404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    Duration xapLength = Duration.ofDays(10);
+    persistResource(domainDeleted.asBuilder().setDeletionTime(START_TIME.minus(xapLength)).build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_oneMilliBeforeDeletion_activeReturns200() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setDeletionTime(START_TIME.plusMillis(1))
+            .setStatusValues(ImmutableSet.of(StatusValue.PENDING_DELETE))
+            .build());
+    JsonObject actualResponse = generateActualJson("dodo.lol");
+    assertThat(response.getStatus()).isEqualTo(200);
+    assertThat(actualResponse.get("ldhName").getAsString()).isEqualTo("dodo.lol");
+    assertThat(actualResponse.getAsJsonArray("status").toString()).contains("pending delete");
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_oneMilliBeforeExpiry_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    Duration xapLength = Duration.ofDays(10);
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setDeletionTime(START_TIME.minus(xapLength).plusMillis(1))
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_oneMilliAfterExpiry_returnsStandard404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    Duration xapLength = Duration.ofDays(10);
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setDeletionTime(START_TIME.minus(xapLength).minusMillis(1))
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_idnDomain_returnsXap404() {
+    persistResource(
+        Tld.get("xn--q9jyb4c")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistResource(domainIdn.asBuilder().setDeletionTime(minusDays(START_TIME, 1)).build());
+
+    // 1. Query via Punycode (A-label)
+    assertAboutJson()
+        .that(generateActualJson("cat.xn--q9jyb4c"))
+        .isEqualTo(generateExpectedXapError("cat.xn--q9jyb4c"));
+    assertThat(response.getStatus()).isEqualTo(404);
+
+    // 2. Query via Unicode (U-label)
+    response = new FakeResponse();
+    action.response = response;
+    assertAboutJson()
+        .that(generateActualJson("cat.みんな"))
+        .isEqualTo(generateExpectedXapError("cat.xn--q9jyb4c"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_atExactAgpBoundary_notFound() {
+    Tld tld =
+        persistResource(
+            Tld.get("lol")
+                .asBuilder()
+                .setExpiryAccessPeriodTransitions(
+                    ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+                .build());
+    Instant creationTime = START_TIME.minus(Duration.ofDays(5));
+    Instant deletionTime = creationTime.plus(tld.getAddGracePeriodLength());
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setCreationTimeForTest(creationTime)
+            .setDeletionTime(deletionTime)
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_sponsoringRegistrar_includeDeleted() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    login("evilregistrar");
+    action.includeDeletedParam = Optional.of(true);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(
+            addDomainBoilerplateNotices(
+                jsonFileBuilder()
+                    .addDomain("dodo.lol", "9-LOL")
+                    .addNameserver("ns1.cat.lol", "2-ROID")
+                    .addNameserver("ns2.dodo.lol", "7-ROID")
+                    .addRegistrar("Yes Virginia <script>")
+                    .load("rdap_domain_deleted.json")));
+    assertThat(response.getStatus()).isEqualTo(200);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_otherRegistrar_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    login("idnregistrar");
+    action.includeDeletedParam = Optional.of(true);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_sponsoringRegistrar_noParam() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    login("evilregistrar");
+    action.includeDeletedParam = Optional.empty();
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_deletedJustAfterAgp_returnsXap404() {
+    Tld tld =
+        persistResource(
+            Tld.get("lol")
+                .asBuilder()
+                .setExpiryAccessPeriodTransitions(
+                    ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+                .build());
+    Instant creationTime = START_TIME.minus(Duration.ofDays(6));
+    Instant deletionTime = creationTime.plus(tld.getAddGracePeriodLength()).plusMillis(1);
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setCreationTimeForTest(creationTime)
+            .setDeletionTime(deletionTime)
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_public_includeDeletedTrue_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    action.includeDeletedParam = Optional.of(true);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_public_includeDeletedFalse_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    action.includeDeletedParam = Optional.of(false);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_otherRegistrar_includeDeletedFalse_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    login("idnregistrar");
+    action.includeDeletedParam = Optional.of(false);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_sponsoringRegistrar_includeDeletedFalse_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    login("evilregistrar");
+    action.includeDeletedParam = Optional.of(false);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_loggedInAsAdmin_includeDeletedFalse_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    loginAsAdmin();
+    action.includeDeletedParam = Optional.of(false);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_loggedInAsAdmin_noParam_returnsXap404() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    loginAsAdmin();
+    action.includeDeletedParam = Optional.empty();
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomain_rapidRecreationAndDeletionCycle() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+
+    // Step 1: Initial domain in XAP -> returns 404 with XAP notice
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+
+    // Step 2: Re-register domain as a distinct Domain row (new repoId) -> returns 200 OK
+    clock.advanceBy(Duration.ofDays(1));
+    Domain activeDomain = persistActiveDomain("dodo.lol");
+    assertThat(activeDomain.getRepoId()).isNotEqualTo(domainDeleted.getRepoId());
+    response = new FakeResponse();
+    action.response = response;
+    action.rdapJsonFormatter = RdapTestHelper.getTestRdapJsonFormatter(clock);
+    JsonObject activeResponse = generateActualJson("dodo.lol");
+    assertThat(response.getStatus()).isEqualTo(200);
+    assertThat(activeResponse.get("ldhName").getAsString()).isEqualTo("dodo.lol");
+
+    // Step 3: Deleted again outside AGP -> returns 404 with XAP notice
+    clock.advanceBy(Duration.ofDays(10));
+    Instant secondDeletion = START_TIME.plus(Duration.ofDays(11));
+    persistResource(activeDomain.asBuilder().setDeletionTime(secondDeletion).build());
+    clock.advanceBy(Duration.ofDays(1));
+    response = new FakeResponse();
+    action.response = response;
+    action.rdapJsonFormatter = RdapTestHelper.getTestRdapJsonFormatter(clock);
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
     assertThat(response.getStatus()).isEqualTo(404);
   }
 

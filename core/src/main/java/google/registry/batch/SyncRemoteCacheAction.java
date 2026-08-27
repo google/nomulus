@@ -14,16 +14,20 @@
 
 package google.registry.batch;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.model.common.Cursor.CursorType.REMOTE_CACHE_DOMAIN_SYNC;
 import static google.registry.model.common.Cursor.CursorType.REMOTE_CACHE_HOST_SYNC;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.request.Action.Method.POST;
+import static google.registry.util.DateTimeUtils.END_INSTANT;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static jakarta.servlet.http.HttpServletResponse.SC_NO_CONTENT;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.flogger.FluentLogger;
@@ -32,7 +36,9 @@ import com.google.monitoring.metrics.IncrementableMetric;
 import com.google.monitoring.metrics.LabelDescriptor;
 import com.google.monitoring.metrics.MetricRegistryImpl;
 import google.registry.cache.SimplifiedJedisClient;
+import google.registry.config.RegistryConfig.Config;
 import google.registry.model.EppResource;
+import google.registry.model.ForeignKeyUtils;
 import google.registry.model.common.Cursor;
 import google.registry.model.domain.Domain;
 import google.registry.model.host.Host;
@@ -87,13 +93,18 @@ public class SyncRemoteCacheAction implements Runnable {
   private final LockHandler lockHandler;
   private final Response response;
   private final Optional<SimplifiedJedisClient> jedisClient;
+  private final Duration domainExpiryAccessPeriodTotalLength;
 
   @Inject
   public SyncRemoteCacheAction(
-      LockHandler lockHandler, Response response, Optional<SimplifiedJedisClient> jedisClient) {
+      LockHandler lockHandler,
+      Response response,
+      Optional<SimplifiedJedisClient> jedisClient,
+      @Config("domainExpiryAccessPeriodTotalLength") Duration domainExpiryAccessPeriodTotalLength) {
     this.lockHandler = lockHandler;
     this.response = response;
     this.jedisClient = jedisClient;
+    this.domainExpiryAccessPeriodTotalLength = domainExpiryAccessPeriodTotalLength;
   }
 
   @Override
@@ -156,7 +167,26 @@ public class SyncRemoteCacheAction implements Runnable {
       return 0;
     }
     logger.atInfo().log("Processing %d domains", domains.size());
-    processResources(Domain.class, domains, Domain::getDomainName);
+    ImmutableSet<String> nonActiveDomainNames =
+        domains.stream()
+            .filter(domain -> !domain.getDeletionTime().equals(END_INSTANT))
+            .map(Domain::getDomainName)
+            .collect(toImmutableSet());
+    ImmutableMap<String, Domain> mostRecentDomains =
+        nonActiveDomainNames.isEmpty()
+            ? ImmutableMap.of()
+            : ForeignKeyUtils.loadMostRecentResourceObjects(
+                Domain.class, nonActiveDomainNames, false);
+    ImmutableList<Domain> authoritativeDomains =
+        domains.stream()
+            .collect(
+                toImmutableMap(
+                    Domain::getDomainName,
+                    domain -> mostRecentDomains.getOrDefault(domain.getDomainName(), domain),
+                    (first, second) -> first))
+            .values()
+            .asList();
+    processResources(Domain.class, authoritativeDomains, Domain::getDomainName);
     setNewCursorTime(domains, REMOTE_CACHE_DOMAIN_SYNC);
     return domains.size();
   }
@@ -187,10 +217,12 @@ public class SyncRemoteCacheAction implements Runnable {
     ImmutableList.Builder<SimplifiedJedisClient.JedisResource<T>> toSaveBuilder =
         new ImmutableList.Builder<>();
 
+    Instant now = tm().getTxTime();
     for (T resource : resources) {
       String key = getKeyFunction.apply(resource);
-      if (resource.getDeletionTime().isAfter(tm().getTxTime())) {
-        toSaveBuilder.add(new SimplifiedJedisClient.JedisResource<>(key, resource));
+      if (shouldSaveResourceInRemoteCache(resource, now)) {
+        toSaveBuilder.add(
+            new SimplifiedJedisClient.JedisResource<>(key, resource, getExpirationTime(resource)));
       } else {
         toDeleteBuilder.add(key);
       }
@@ -202,6 +234,19 @@ public class SyncRemoteCacheAction implements Runnable {
     logger.atInfo().log("Invalidated %d from the remote cache", toDelete.size());
     jedisClient.get().setAll(toSave);
     logger.atInfo().log("Set %d in the remote cache", toSave.size());
+  }
+
+  private Instant getExpirationTime(EppResource resource) {
+    if (resource instanceof Domain domain) {
+      return domain.getDeletionTime().equals(END_INSTANT)
+          ? END_INSTANT
+          : domain.getDeletionTime().plus(domainExpiryAccessPeriodTotalLength);
+    }
+    return resource.getDeletionTime();
+  }
+
+  private boolean shouldSaveResourceInRemoteCache(EppResource resource, Instant now) {
+    return getExpirationTime(resource).isAfter(now);
   }
 
   private Instant getPreviousCursorTime(Cursor.CursorType cursorType) {

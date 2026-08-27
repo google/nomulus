@@ -39,6 +39,7 @@ public class UpdateAutoTimestamp extends ImmutableObject implements UnsafeSerial
   @RecursivePreUpdate
   public void setTimestamp() {
     lastUpdateTime = tm().getTxTime();
+    hashCode = null;
   }
 
   /** Returns the timestamp, or {@code START_INSTANT} if it's null. */

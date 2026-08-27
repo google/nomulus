@@ -17,6 +17,7 @@ package google.registry.flows;
 import static com.google.common.collect.Sets.intersection;
 import static google.registry.model.EppResourceUtils.isLinked;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import google.registry.flows.EppException.AuthorizationErrorException;
@@ -116,17 +117,21 @@ public final class ResourceFlowUtils {
    * <p>If there is no need to specially handle the situation of recently deleted resources, then
    * simply pass a lookback duration of {@link Duration#ZERO}.
    */
+  @SuppressWarnings("unchecked")
   public static <R extends EppResource> Optional<R> verifyResourceDoesNotExist(
       Class<R> clazz, String targetId, Instant now, Duration lookback, String registrarId)
       throws EppException {
     Instant startOfWindow = now.minus(lookback);
-    Optional<R> resource = ForeignKeyUtils.loadResource(clazz, targetId, startOfWindow);
-    if (resource.isPresent()) {
-      if (resource.get().getDeletionTime().isBefore(now)) {
-        return resource;
+    R resource =
+        ForeignKeyUtils.loadMostRecentResourceObjects(clazz, ImmutableList.of(targetId), false)
+            .get(targetId);
+    if (resource != null && startOfWindow.isBefore(resource.getDeletionTime())) {
+      R projectedResource = (R) resource.cloneProjectedAtTime(now);
+      if (!projectedResource.getDeletionTime().isAfter(now)) {
+        return Optional.of(projectedResource);
       }
       // These are similar exceptions, but we can track them internally as log-based metrics.
-      if (Objects.equals(registrarId, resource.get().getPersistedCurrentSponsorRegistrarId())) {
+      if (Objects.equals(registrarId, projectedResource.getPersistedCurrentSponsorRegistrarId())) {
         throw new ResourceAlreadyExistsForThisClientException(targetId);
       } else {
         throw new ResourceCreateContentionException(targetId);
