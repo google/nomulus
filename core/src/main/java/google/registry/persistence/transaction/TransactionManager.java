@@ -132,6 +132,19 @@ public interface TransactionManager {
   Instant getTxTime();
 
   /**
+   * Registers a callback to run after the current transaction commits successfully.
+   *
+   * <p>Callbacks run in registration order after the database commit completes and {@link
+   * #inTransaction()} has returned to {@code false}. Callbacks registered during rolled-back or
+   * retried attempts are discarded. Any {@link RuntimeException} thrown by a callback is logged and
+   * swallowed so it cannot fail an already-committed transaction.
+   *
+   * @throws IllegalArgumentException if {@code callback} is null.
+   * @throws IllegalStateException if the caller is not in a transaction.
+   */
+  void afterCommit(Runnable callback);
+
+  /**
    * Persists a new entity in the database, throwing an exception if the entity already exists.
    *
    * <p>Note: This method uses {@link jakarta.persistence.EntityManager#persist} and <b>modifies the

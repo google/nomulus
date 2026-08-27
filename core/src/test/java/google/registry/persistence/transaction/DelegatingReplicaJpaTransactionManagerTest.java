@@ -15,10 +15,13 @@
 package google.registry.persistence.transaction;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
@@ -131,5 +134,57 @@ public class DelegatingReplicaJpaTransactionManagerTest {
     transactionManager.teardown();
     verify(replica1).teardown();
     verify(replica2).teardown();
+  }
+
+  @Test
+  void testAfterCommit_delegatesToActiveReplica() throws Exception {
+    when(random.nextInt(2)).thenReturn(0);
+    when(replica1.transact(any(), any(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              Callable<Object> work = invocation.getArgument(1);
+              return work.call();
+            });
+    Runnable callback = () -> {};
+
+    transactionManager.transact(
+        () -> {
+          transactionManager.afterCommit(callback);
+          return null;
+        });
+
+    verify(replica1).afterCommit(callback);
+  }
+
+  @Test
+  void testAfterCommit_outsideTransaction_throws() {
+    assertThrows(IllegalStateException.class, () -> transactionManager.afterCommit(() -> {}));
+  }
+
+  @Test
+  void testAfterCommit_nullCallback_outsideTransaction_throwsIllegalArgumentException() {
+    assertThrows(IllegalArgumentException.class, () -> transactionManager.afterCommit(null));
+    verifyNoInteractions(replica1, replica2);
+  }
+
+  @Test
+  void testAfterCommit_nullCallback_insideTransaction_throwsIllegalArgumentException() {
+    when(random.nextInt(2)).thenReturn(0);
+    when(replica1.transact(any(), any(), anyBoolean()))
+        .thenAnswer(
+            invocation -> {
+              Callable<Object> work = invocation.getArgument(1);
+              return work.call();
+            });
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            transactionManager.transact(
+                () -> {
+                  transactionManager.afterCommit(null);
+                  return null;
+                }));
+    verify(replica1, never()).afterCommit(any());
   }
 }

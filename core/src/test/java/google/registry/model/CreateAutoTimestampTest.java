@@ -76,4 +76,22 @@ public class CreateAutoTimestampTest {
             });
     assertThat(reload().createTime.getTimestamp()).isEqualTo(oldCreateTime);
   }
+
+  @Test
+  void testSaveInvalidatesCachedHashCode() {
+    CreateAutoTimestampTestObject object = new CreateAutoTimestampTestObject();
+    int hashCodeBeforePersist = object.createTime.hashCode();
+    Instant transactionTime =
+        tm().transact(
+                () -> {
+                  tm().insert(object);
+                  return tm().getTxTime();
+                });
+    CreateAutoTimestamp expected = CreateAutoTimestamp.create(transactionTime);
+    assertThat(object.createTime.getTimestamp()).isEqualTo(transactionTime);
+    assertThat(object.createTime.hashCode()).isEqualTo(expected.hashCode());
+    assertThat(object.createTime).isEqualTo(expected);
+    assertThat(object.createTime.hashCode()).isNotEqualTo(hashCodeBeforePersist);
+    assertThat(reload().createTime).isEqualTo(object.createTime);
+  }
 }

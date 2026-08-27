@@ -21,6 +21,7 @@ import dagger.Subcomponent;
 import google.registry.batch.AsyncTaskEnqueuer;
 import google.registry.batch.AsyncTaskEnqueuerTest;
 import google.registry.batch.CloudTasksUtils;
+import google.registry.cache.SimplifiedJedisClient;
 import google.registry.config.RegistryConfig.ConfigModule;
 import google.registry.config.RegistryConfig.ConfigModule.TmchCaMode;
 import google.registry.flows.custom.CustomLogicFactory;
@@ -43,6 +44,7 @@ import google.registry.util.Clock;
 import google.registry.util.Sleeper;
 import jakarta.inject.Singleton;
 import java.time.Duration;
+import java.util.Optional;
 
 /** Dagger component for running EPP tests. */
 @Singleton
@@ -64,6 +66,7 @@ public interface EppTestComponent {
     private Sleeper sleeper;
     private CloudTasksHelper cloudTasksHelper;
     private FlowQuotaManager flowQuotaManager;
+    private Optional<SimplifiedJedisClient> jedisClient = Optional.empty();
 
     public CloudTasksHelper getCloudTasksHelper() {
       return cloudTasksHelper;
@@ -78,6 +81,11 @@ public interface EppTestComponent {
     }
 
     public static FakesAndMocksModule create(FakeClock clock) {
+      return create(clock, Optional.empty());
+    }
+
+    public static FakesAndMocksModule create(
+        FakeClock clock, Optional<SimplifiedJedisClient> jedisClient) {
       FakesAndMocksModule instance = new FakesAndMocksModule();
       CloudTasksHelper cloudTasksHelper = new CloudTasksHelper(clock);
       instance.asyncTaskEnqueuer =
@@ -92,6 +100,7 @@ public interface EppTestComponent {
       instance.cloudTasksHelper = cloudTasksHelper;
       instance.flowQuotaManager =
           new FlowQuotaManager(new NoopQuotaManager(), 3, Duration.ofSeconds(10));
+      instance.jedisClient = jedisClient;
       return instance;
     }
 
@@ -148,6 +157,11 @@ public interface EppTestComponent {
     @Provides
     FlowQuotaManager provideFlowQuotaManager() {
       return flowQuotaManager;
+    }
+
+    @Provides
+    Optional<SimplifiedJedisClient> provideJedisClient() {
+      return jedisClient;
     }
   }
 

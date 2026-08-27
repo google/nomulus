@@ -58,7 +58,9 @@ import static google.registry.util.DateTimeUtils.plusYears;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.flogger.FluentLogger;
 import com.google.common.net.InternetDomainName;
+import google.registry.cache.SimplifiedJedisClient;
 import google.registry.config.RegistryConfig;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.flows.EppException;
@@ -209,6 +211,8 @@ import org.joda.money.Money;
 @ReportingSpec(ActivityReportField.DOMAIN_CREATE)
 public final class DomainCreateFlow implements MutatingFlow {
 
+  private static final FluentLogger logger = FluentLogger.forEnclosingClass();
+
   /** Anchor tenant creates should always be for 2 years, since they get 2 years free. */
   private static final int ANCHOR_TENANT_CREATE_VALID_YEARS = 2;
 
@@ -224,6 +228,7 @@ public final class DomainCreateFlow implements MutatingFlow {
   @Inject DomainFlowTmchUtils tmchUtils;
   @Inject DomainPricingLogic pricingLogic;
   @Inject DomainDeletionTimeCache domainDeletionTimeCache;
+  @Inject Optional<SimplifiedJedisClient> jedisClient;
 
   @Inject
   @Config("domainExpiryAccessPeriodTotalLength")
@@ -255,13 +260,13 @@ public final class DomainCreateFlow implements MutatingFlow {
     InternetDomainName domainName = validateDomainName(command.getDomainName());
     String domainLabel = domainName.parts().getFirst();
     Tld tld = Tld.get(domainName.parent().toString());
-    Duration lookback =
-        tld.getExpiryAccessPeriodModeAt(now) == Tld.ExpiryAccessPeriodMode.ENABLED
-            ? domainExpiryAccessPeriodTotalLength
-            : Duration.ZERO;
     Optional<Domain> recentlyDeletedDomain =
-        verifyResourceDoesNotExist(Domain.class, targetId, now, lookback, registrarId)
-            .filter(domain -> isDomainEligibleForXap(domain, tld, now));
+        verifyResourceDoesNotExist(
+            Domain.class, targetId, now, domainExpiryAccessPeriodTotalLength, registrarId);
+    Optional<Domain> xapDomain =
+        tld.getExpiryAccessPeriodModeAt(now) == Tld.ExpiryAccessPeriodMode.ENABLED
+            ? recentlyDeletedDomain.filter(domain -> isDomainEligibleForXap(domain, tld, now))
+            : Optional.empty();
     validateCreateCommandContactsAndNameservers(command, tld, domainName);
     TldState tldState = tld.getTldState(now);
     Optional<LaunchCreateExtension> launchCreate =
@@ -297,7 +302,7 @@ public final class DomainCreateFlow implements MutatingFlow {
     if (!isSuperuser) {
       checkAllowedAccessToTld(registrarId, tld.getTldStr());
       checkHasBillingAccount(registrarId, tld.getTldStr());
-      if (recentlyDeletedDomain.isPresent()
+      if (xapDomain.isPresent()
           && !Registrar.loadByRegistrarIdCached(registrarId).get().getExpiryAccessPeriodEnabled()) {
         throw new DomainReservedException(domainName.toString());
       }
@@ -348,14 +353,7 @@ public final class DomainCreateFlow implements MutatingFlow {
         eppInput.getSingleExtension(FeeCreateCommandExtension.class);
     FeesAndCredits feesAndCredits =
         pricingLogic.getCreatePrice(
-            tld,
-            targetId,
-            now,
-            recentlyDeletedDomain,
-            years,
-            isAnchorTenant,
-            isSunriseCreate,
-            allocationToken);
+            tld, targetId, now, xapDomain, years, isAnchorTenant, isSunriseCreate, allocationToken);
     validateFeeChallenge(feeCreate, feesAndCredits, defaultTokenUsed);
     Optional<SecDnsCreateExtension> secDnsCreate =
         validateSecDnsExtension(eppInput.getSingleExtension(SecDnsCreateExtension.class));
@@ -461,6 +459,31 @@ public final class DomainCreateFlow implements MutatingFlow {
                 .setYears(years)
                 .build());
     persistEntityChanges(entityChanges);
+    if (recentlyDeletedDomain.isPresent() && tld.getTldType().equals(TldType.REAL)) {
+      Optional<Domain> persistedDomain =
+          entityChanges.getInserts().stream()
+              .filter(Domain.class::isInstance)
+              .map(Domain.class::cast)
+              .findFirst();
+      jedisClient.ifPresent(
+          client ->
+              persistedDomain.ifPresent(
+                  createdDomain ->
+                      tm().afterCommit(
+                              () -> {
+                                try {
+                                  client.set(
+                                      new SimplifiedJedisClient.JedisResource<>(
+                                          targetId,
+                                          createdDomain.asBuilder().build(),
+                                          END_INSTANT));
+                                } catch (RuntimeException e) {
+                                  logger.atWarning().withCause(e).log(
+                                      "Failed to update Valkey cache for newly created domain %s.",
+                                      targetId);
+                                }
+                              })));
+    }
 
     // If the registrar is participating in tiered pricing promos, return the standard price in the
     // response (even if the actual charged price is less)
@@ -473,7 +496,7 @@ public final class DomainCreateFlow implements MutatingFlow {
                 tld,
                 targetId,
                 now,
-                recentlyDeletedDomain,
+                xapDomain,
                 years,
                 isAnchorTenant,
                 isSunriseCreate,
@@ -694,7 +717,7 @@ public final class DomainCreateFlow implements MutatingFlow {
   private void verifyDomainDoesNotExist() throws ResourceCreateContentionException {
     Optional<Instant> previousDeletionTime =
         domainDeletionTimeCache.getDeletionTimeForDomain(targetId);
-    if (previousDeletionTime.isPresent() && !tm().getTxTime().isAfter(previousDeletionTime.get())) {
+    if (previousDeletionTime.isPresent() && tm().getTxTime().isBefore(previousDeletionTime.get())) {
       throw new ResourceCreateContentionException(targetId);
     }
   }

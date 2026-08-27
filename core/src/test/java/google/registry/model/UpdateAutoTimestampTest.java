@@ -94,4 +94,36 @@ public class UpdateAutoTimestampTest {
     UpdateAutoTimestampTestObject secondRead = reload();
     assertThat(secondRead.updateTime.getTimestamp()).isEqualTo(originalTime);
   }
+
+  @Test
+  void testSaveInvalidatesCachedHashCode() {
+    Instant saveTime = Instant.parse("2024-01-02T00:00:00Z");
+    clock.setTo(saveTime);
+    UpdateAutoTimestampTestObject object = new UpdateAutoTimestampTestObject();
+    int hashCodeBeforePersist = object.updateTime.hashCode();
+    tm().transact(() -> tm().insert(object));
+    UpdateAutoTimestamp expected = UpdateAutoTimestamp.create(saveTime);
+    assertThat(object.updateTime.getTimestamp()).isEqualTo(saveTime);
+    assertThat(object.updateTime.hashCode()).isEqualTo(expected.hashCode());
+    assertThat(object.updateTime).isEqualTo(expected);
+    assertThat(object.updateTime.hashCode()).isNotEqualTo(hashCodeBeforePersist);
+    assertThat(reload().updateTime).isEqualTo(object.updateTime);
+  }
+
+  @Test
+  void testResavingOverwritesOriginalTimeAndInvalidatesCachedHashCode() {
+    Instant oldTime = Instant.parse("2024-01-01T00:00:00Z");
+    Instant saveTime = Instant.parse("2024-01-02T00:00:00Z");
+    clock.setTo(saveTime);
+    UpdateAutoTimestampTestObject object = new UpdateAutoTimestampTestObject();
+    object.updateTime = UpdateAutoTimestamp.create(oldTime);
+    int hashCodeBeforePersist = object.updateTime.hashCode();
+    tm().transact(() -> tm().insert(object));
+    UpdateAutoTimestamp expected = UpdateAutoTimestamp.create(saveTime);
+    assertThat(object.updateTime.getTimestamp()).isEqualTo(saveTime);
+    assertThat(object.updateTime.hashCode()).isEqualTo(expected.hashCode());
+    assertThat(object.updateTime).isEqualTo(expected);
+    assertThat(object.updateTime.hashCode()).isNotEqualTo(hashCodeBeforePersist);
+    assertThat(reload().updateTime).isEqualTo(object.updateTime);
+  }
 }
