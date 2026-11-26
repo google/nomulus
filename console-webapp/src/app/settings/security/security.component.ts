@@ -42,17 +42,18 @@ export class SecurityComponent {
     public registrarService: RegistrarService
   ) {
     effect(() => {
-      const registrar = this.registrarService.registrar();
-      if (registrar) {
-        untracked(() => {
-          this.securityService.isEditingSecurity.set(false);
-          this.securityService.isEditingPassword.set(false);
-        });
-      }
+      this.registrarService.registrarId();
+      untracked(() => {
+        this.securityService.isEditingSecurity.set(false);
+        this.securityService.isEditingPassword.set(false);
+      });
     });
   }
 
   editSecurity() {
+    if (!this.registrarService.registrar()) {
+      return;
+    }
     this.securityService.isEditingSecurity.set(true);
   }
 
