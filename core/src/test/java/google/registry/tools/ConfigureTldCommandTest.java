@@ -16,7 +16,12 @@ package google.registry.tools;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.EntityYamlUtils.createObjectMapper;
 import static google.registry.model.domain.token.AllocationToken.TokenType.DEFAULT_PROMO;
+import static google.registry.model.domain.token.AllocationToken.TokenType.SINGLE_USE;
+import static google.registry.model.tld.Tld.TldState.GENERAL_AVAILABILITY;
+import static google.registry.model.tld.Tld.TldState.PREDELEGATION;
+import static google.registry.model.tld.Tld.TldState.QUIET_PERIOD;
 import static google.registry.testing.DatabaseHelper.createTld;
+import static google.registry.testing.DatabaseHelper.deleteResource;
 import static google.registry.testing.DatabaseHelper.persistPremiumList;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.LogsSubject.assertAboutLogs;
@@ -32,6 +37,7 @@ import static org.joda.money.CurrencyUnit.USD;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
@@ -730,5 +736,376 @@ public class ConfigureTldCommandTest extends CommandTestCase<ConfigureTldCommand
     assertThat(updatedTld.getCreateBillingCost(fakeClock.now())).isEqualTo(Money.of(USD, 25));
     testTldConfiguredSuccessfully(updatedTld, "tld.yaml");
     assertThat(updatedTld.getBreakglassMode()).isFalse();
+  }
+
+  @Test
+  void testFailure_invalidTldStateTransitionInYaml_gaToPdt() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "  \"1970-01-01T00:00:00.000Z\": \"GENERAL_AVAILABILITY\"",
+                """
+                  "1970-01-01T00:00:00.000Z": "GENERAL_AVAILABILITY"
+                  "2025-01-01T00:00:00.000Z": "PDT"\
+                """);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    JsonMappingException thrown =
+        assertThrows(JsonMappingException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo("tldStateTransitions map cannot transition from GENERAL_AVAILABILITY to PDT.");
+  }
+
+  @Test
+  void testFailure_invalidTldStateTransitionInYaml_gaToSunrise() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "  \"1970-01-01T00:00:00.000Z\": \"GENERAL_AVAILABILITY\"",
+                """
+                  "1970-01-01T00:00:00.000Z": "GENERAL_AVAILABILITY"
+                  "2025-01-01T00:00:00.000Z": "START_DATE_SUNRISE"\
+                """);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    JsonMappingException thrown =
+        assertThrows(JsonMappingException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo(
+            "tldStateTransitions map cannot transition from GENERAL_AVAILABILITY to"
+                + " START_DATE_SUNRISE.");
+  }
+
+  @Test
+  void testFailure_invalidTldStateTransitionInYaml_gaToQuietPeriodToPdt() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "  \"1970-01-01T00:00:00.000Z\": \"GENERAL_AVAILABILITY\"",
+                """
+                  "1970-01-01T00:00:00.000Z": "GENERAL_AVAILABILITY"
+                  "2025-01-01T00:00:00.000Z": "QUIET_PERIOD"
+                  "2025-02-01T00:00:00.000Z": "PDT"\
+                """);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    JsonMappingException thrown =
+        assertThrows(JsonMappingException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasCauseThat()
+        .hasMessageThat()
+        .isEqualTo(
+            "tldStateTransitions map cannot transition from GENERAL_AVAILABILITY to PDT (even via"
+                + " QUIET_PERIOD).");
+  }
+
+  @Test
+  void testSuccess_validDefaultPromoTokenInYaml() throws Exception {
+    AllocationToken defaultToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("promo1")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"promo1\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    assertThat(Tld.get("tld").getDefaultPromoTokens()).containsExactly(defaultToken.createVKey());
+  }
+
+  @Test
+  void testSuccess_allTldDefaultPromoTokenInYaml() throws Exception {
+    AllocationToken allTldsToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("promoAllTlds")
+                .setTokenType(DEFAULT_PROMO)
+                .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"promoAllTlds\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    assertThat(Tld.get("tld").getDefaultPromoTokens()).containsExactly(allTldsToken.createVKey());
+  }
+
+  @Test
+  void testFailure_defaultPromoTokenInYamlDoesNotExist() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"missingToken\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("Default promo token missingToken does not exist");
+  }
+
+  @Test
+  void testFailure_defaultPromoTokenInYamlWrongTokenType() throws Exception {
+    persistResource(
+        new AllocationToken.Builder()
+            .setToken("singleUse")
+            .setTokenType(SINGLE_USE)
+            .setAllowedTlds(ImmutableSet.of("tld"))
+            .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"singleUse\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo(
+            "Token singleUse has an invalid token type of SINGLE_USE. DefaultPromoTokens must be of"
+                + " the type DEFAULT_PROMO");
+  }
+
+  @Test
+  void testFailure_defaultPromoTokenInYamlNotValidForTld() throws Exception {
+    persistResource(
+        new AllocationToken.Builder()
+            .setToken("otherPromo")
+            .setTokenType(DEFAULT_PROMO)
+            .setAllowedTlds(ImmutableSet.of("other"))
+            .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"otherPromo\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo(
+            "The token otherPromo is not valid for this TLD. The valid TLDs for it are [other]");
+  }
+
+  @Test
+  void testSuccess_validTldStateTransitionInYaml_gaPauseAndResumeViaQuietPeriod() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "  \"1970-01-01T00:00:00.000Z\": \"GENERAL_AVAILABILITY\"",
+                """
+                  "1970-01-01T00:00:00.000Z": "GENERAL_AVAILABILITY"
+                  "2025-01-01T00:00:00.000Z": "QUIET_PERIOD"
+                  "2025-02-01T00:00:00.000Z": "GENERAL_AVAILABILITY"\
+                """);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    Tld tld = Tld.get("tld");
+    assertThat(tld.getTldState(Instant.parse("2025-01-01T00:00:00.000Z"))).isEqualTo(QUIET_PERIOD);
+    assertThat(tld.getTldState(Instant.parse("2025-02-01T00:00:00.000Z")))
+        .isEqualTo(GENERAL_AVAILABILITY);
+  }
+
+  @Test
+  void testSuccess_validTldStateTransitionInYaml_pdtToPredelegation() throws Exception {
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "  \"1970-01-01T00:00:00.000Z\": \"GENERAL_AVAILABILITY\"",
+                """
+                  "1970-01-01T00:00:00.000Z": "PREDELEGATION"
+                  "2025-01-01T00:00:00.000Z": "PDT"
+                  "2025-02-01T00:00:00.000Z": "PREDELEGATION"\
+                """);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    Tld tld = Tld.get("tld");
+    assertThat(tld.isPdt(Instant.parse("2025-01-01T00:00:00.000Z"))).isTrue();
+    assertThat(tld.getTldState(Instant.parse("2025-02-01T00:00:00.000Z"))).isEqualTo(PREDELEGATION);
+  }
+
+  @Test
+  void testSuccess_updateTld_toleratesPreExistingMissingDefaultPromoToken() throws Exception {
+    Tld tld = createTld("tld");
+    AllocationToken staleToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("stalePromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    persistResource(
+        tld.asBuilder().setDefaultPromoTokens(ImmutableList.of(staleToken.createVKey())).build());
+    deleteResource(staleToken);
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"stalePromo\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    Tld updatedTld = Tld.get("tld");
+    assertThat(updatedTld.getCreateBillingCost(Instant.parse("2022-09-01T00:00:00.000Z")))
+        .isEqualTo(Money.of(USD, 25));
+    assertThat(updatedTld.getDefaultPromoTokens()).containsExactly(staleToken.createVKey());
+  }
+
+  @Test
+  void testSuccess_clearBreakGlassNoDiff_toleratesPreExistingMissingDefaultPromoToken()
+      throws Exception {
+    AllocationToken staleToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("stalePromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"stalePromo\"");
+    Tld existingTld = objectMapper.readValue(yaml, Tld.class);
+    persistResource(existingTld.asBuilder().setBreakglassMode(true).build());
+    deleteResource(staleToken);
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile, "--break_glass=false");
+    Tld updatedTld = Tld.get("tld");
+    assertThat(updatedTld.getBreakglassMode()).isFalse();
+    assertThat(updatedTld.getDefaultPromoTokens()).containsExactly(staleToken.createVKey());
+    assertAboutLogs()
+        .that(logHandler)
+        .hasLogAtLevelWithMessage(INFO, "Break glass mode removed from TLD: tld");
+  }
+
+  @Test
+  void testSuccess_updateTld_toleratesPreExistingWrongTldDefaultPromoToken() throws Exception {
+    Tld tld = createTld("tld");
+    AllocationToken driftedToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("driftedPromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    persistResource(
+        tld.asBuilder().setDefaultPromoTokens(ImmutableList.of(driftedToken.createVKey())).build());
+    // Simulate out-of-band update_allocation_tokens narrowing allowedTlds after TLD sync.
+    persistResource(driftedToken.asBuilder().setAllowedTlds(ImmutableSet.of("other")).build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace("defaultPromoTokens: []", "defaultPromoTokens:\n- \"driftedPromo\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    runCommandForced("--input=" + tldFile);
+    Tld updatedTld = Tld.get("tld");
+    assertThat(updatedTld.getCreateBillingCost(Instant.parse("2022-09-01T00:00:00.000Z")))
+        .isEqualTo(Money.of(USD, 25));
+    assertThat(updatedTld.getDefaultPromoTokens()).containsExactly(driftedToken.createVKey());
+  }
+
+  @Test
+  void testFailure_updateTld_rejectsNewlyAddedMissingDefaultPromoToken() throws Exception {
+    Tld tld = createTld("tld");
+    AllocationToken staleToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("stalePromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    persistResource(
+        tld.asBuilder().setDefaultPromoTokens(ImmutableList.of(staleToken.createVKey())).build());
+    deleteResource(staleToken);
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "defaultPromoTokens: []",
+                "defaultPromoTokens:\n- \"stalePromo\"\n- \"newMissingToken\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("Default promo token newMissingToken does not exist");
+  }
+
+  @Test
+  void testFailure_updateTld_rejectsNewlyAddedWrongTypeDefaultPromoToken() throws Exception {
+    Tld tld = createTld("tld");
+    AllocationToken staleToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("stalePromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    persistResource(
+        tld.asBuilder().setDefaultPromoTokens(ImmutableList.of(staleToken.createVKey())).build());
+    deleteResource(staleToken);
+    persistResource(
+        new AllocationToken.Builder()
+            .setToken("newSingleUse")
+            .setTokenType(SINGLE_USE)
+            .setAllowedTlds(ImmutableSet.of("tld"))
+            .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "defaultPromoTokens: []",
+                "defaultPromoTokens:\n- \"stalePromo\"\n- \"newSingleUse\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo(
+            "Token newSingleUse has an invalid token type of SINGLE_USE. DefaultPromoTokens must be"
+                + " of the type DEFAULT_PROMO");
+  }
+
+  @Test
+  void testFailure_updateTld_rejectsNewlyAddedWrongTldDefaultPromoToken() throws Exception {
+    Tld tld = createTld("tld");
+    AllocationToken staleToken =
+        persistResource(
+            new AllocationToken.Builder()
+                .setToken("stalePromo")
+                .setTokenType(DEFAULT_PROMO)
+                .setAllowedTlds(ImmutableSet.of("tld"))
+                .build());
+    persistResource(
+        tld.asBuilder().setDefaultPromoTokens(ImmutableList.of(staleToken.createVKey())).build());
+    deleteResource(staleToken);
+    persistResource(
+        new AllocationToken.Builder()
+            .setToken("newOtherPromo")
+            .setTokenType(DEFAULT_PROMO)
+            .setAllowedTlds(ImmutableSet.of("other"))
+            .build());
+    String yaml =
+        loadFile(getClass(), "tld.yaml")
+            .replace(
+                "defaultPromoTokens: []",
+                "defaultPromoTokens:\n- \"stalePromo\"\n- \"newOtherPromo\"");
+    File tldFile = tmpDir.resolve("tld.yaml").toFile();
+    Files.asCharSink(tldFile, UTF_8).write(yaml);
+    IllegalArgumentException thrown =
+        assertThrows(IllegalArgumentException.class, () -> runCommandForced("--input=" + tldFile));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo(
+            "The token newOtherPromo is not valid for this TLD. The valid TLDs for it are"
+                + " [other]");
   }
 }
