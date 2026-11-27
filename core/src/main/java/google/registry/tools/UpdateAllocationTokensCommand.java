@@ -15,10 +15,10 @@
 package google.registry.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.partition;
-import static com.google.common.collect.Streams.stream;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 
 import com.beust.jcommander.Parameter;
@@ -34,6 +34,7 @@ import google.registry.model.domain.token.AllocationToken;
 import google.registry.model.domain.token.AllocationToken.RegistrationBehavior;
 import google.registry.model.domain.token.AllocationToken.TokenStatus;
 import google.registry.model.domain.token.AllocationToken.TokenType;
+import google.registry.persistence.VKey;
 import google.registry.tools.params.MoneyParameter;
 import google.registry.tools.params.StringListParameter;
 import google.registry.tools.params.TransitionListParameter.TokenStatusTransitions;
@@ -146,21 +147,14 @@ final class UpdateAllocationTokensCommand extends UpdateOrDeleteAllocationTokens
   private static final int BATCH_SIZE = 20;
   private static final Joiner JOINER = Joiner.on(", ");
 
-  private ImmutableSet<AllocationToken> tokensToSave;
-  private boolean endToken = false;
+  private ImmutableList<VKey<AllocationToken>> tokenKeysToSave;
 
   @Override
   public void init() {
-    if (tokenStatusTransitions != null
-        && (tokenStatusTransitions.containsValue(TokenStatus.ENDED)
-            || tokenStatusTransitions.containsValue(TokenStatus.CANCELLED))) {
-      endToken = true;
-    }
-
     GenerateAllocationTokensCommand.verifyAllRegistrarIdsExist(allowedClientIds);
     GenerateAllocationTokensCommand.verifyAllTldsExist(allowedTlds);
 
-    tokensToSave =
+    tokenKeysToSave =
         tm().transact(
                 () ->
                     tm().loadByKeys(getTokenKeys(tokens, prefix)).values().stream()
@@ -172,37 +166,65 @@ final class UpdateAllocationTokensCommand extends UpdateOrDeleteAllocationTokens
                                 !entry
                                     .getKey()
                                     .equals(entry.getValue())) // only update changed tokens
-                        .map(Map.Entry::getValue)
-                        .collect(toImmutableSet()));
+                        .map(entry -> entry.getKey().createVKey())
+                        .collect(toImmutableList()));
   }
 
   @Override
   public String prompt() {
-    return String.format("Update %d tokens?", tokensToSave.size());
+    return String.format("Update %d tokens?", tokenKeysToSave.size());
   }
 
   @Override
   protected String execute() {
-    long numUpdated =
-        stream(partition(tokensToSave, BATCH_SIZE))
-            .mapToLong(batch -> tm().transact(() -> saveBatch(ImmutableList.copyOf(batch))))
-            .sum();
+    long numUpdated = 0;
+    for (List<VKey<AllocationToken>> batch : partition(tokenKeysToSave, BATCH_SIZE)) {
+      ImmutableList<String> updatedTokenNames =
+          tm().transact(() -> saveBatch(ImmutableList.copyOf(batch)));
+      if (!updatedTokenNames.isEmpty()) {
+        printStream.printf(
+            "%s tokens: %s\n", dryRun ? "Would update" : "Updated", JOINER.join(updatedTokenNames));
+      }
+      numUpdated += updatedTokenNames.size();
+    }
     return String.format("Updated %d tokens in total.", numUpdated);
   }
 
-  private AllocationToken updateToken(AllocationToken original) {
-    if (endToken && original.getTokenType().equals(TokenType.BULK_PRICING)) {
-      Long domainsInBulkPackage =
-          tm().query("SELECT COUNT(*) FROM Domain WHERE currentBulkToken = :token", Long.class)
-              .setParameter("token", original.createVKey())
-              .getSingleResult();
+  private boolean isEndingToken() {
+    return tokenStatusTransitions != null
+        && tokenStatusTransitions.values().stream().anyMatch(AllocationToken::isTerminalStatus);
+  }
 
+  private void verifyNoDomainsInBulkPackage(AllocationToken token) {
+    Long domainsInBulkPackage =
+        tm().query("SELECT COUNT(*) FROM Domain WHERE currentBulkToken = :token", Long.class)
+            .setParameter("token", token.createVKey())
+            .getSingleResult();
+    checkArgument(
+        domainsInBulkPackage == 0,
+        "Bulk token %s can not end its promotion because it still has %s domains in the promotion",
+        token.getToken(),
+        domainsInBulkPackage);
+  }
+
+  private AllocationToken updateToken(AllocationToken original) {
+    Instant txTime = null;
+    TokenStatus currentStatus = null;
+    if (tokenStatusTransitions != null) {
+      txTime = tm().getTxTime();
+      currentStatus =
+          original.getTokenStatusTransitions() == null
+              ? TokenStatus.NOT_STARTED
+              : original.getTokenStatusTransitions().getValueAtTime(txTime);
       checkArgument(
-          domainsInBulkPackage == 0,
-          "Bulk token %s can not end its promotion because it still has %s domains in the"
-              + " promotion",
+          !AllocationToken.isTerminalStatus(currentStatus),
+          "Cannot update tokenStatusTransitions for token %s because it is already in terminal"
+              + " status %s",
           original.getToken(),
-          domainsInBulkPackage);
+          currentStatus);
+    }
+    if (isEndingToken() && original.getTokenType().equals(TokenType.BULK_PRICING)) {
+      verifyNoDomainsInBulkPackage(original);
     }
     AllocationToken.Builder builder = original.asBuilder();
     Optional.ofNullable(allowedClientIds)
@@ -229,21 +251,42 @@ final class UpdateAllocationTokensCommand extends UpdateOrDeleteAllocationTokens
     Optional.ofNullable(renewalPriceBehavior).ifPresent(builder::setRenewalPriceBehavior);
     Optional.ofNullable(renewalPrice).ifPresent(builder::setRenewalPrice);
     Optional.ofNullable(registrationBehavior).ifPresent(builder::setRegistrationBehavior);
-    return builder.build();
+    AllocationToken updated = builder.build();
+    if (tokenStatusTransitions != null) {
+      TokenStatus newStatus = updated.getTokenStatusTransitions().getValueAtTime(txTime);
+      checkArgument(
+          newStatus.equals(currentStatus)
+              || AllocationToken.VALID_TOKEN_STATUS_TRANSITIONS.containsEntry(
+                  currentStatus, newStatus),
+          "Cannot transition token %s from current status %s to %s",
+          original.getToken(),
+          currentStatus,
+          newStatus);
+      if (original.getTokenType().equals(TokenType.UNLIMITED_USE)
+          || original.getTokenType().equals(TokenType.DEFAULT_PROMO)) {
+        checkArgument(
+            tokenStatusTransitions.size() > 1,
+            "For %s tokens, tokenStatusTransitions must contain at least one transition beyond"
+                + " NOT_STARTED",
+            original.getTokenType());
+      }
+    }
+    return updated;
   }
 
-  private long saveBatch(ImmutableList<AllocationToken> batch) {
-    if (!dryRun) {
-      tm().putAll(batch);
+  private ImmutableList<String> saveBatch(ImmutableList<VKey<AllocationToken>> batch) {
+    // Re-load and re-validate inside the write transaction to close TOCTOU races between init()
+    // and execute() (e.g., domains added to a BULK_PRICING token or a token reaching a terminal
+    // state while awaiting confirmation).
+    ImmutableList<AllocationToken> updatedBatch =
+        tm().loadByKeys(batch).values().stream()
+            .map(original -> Map.entry(original, updateToken(original)))
+            .filter(entry -> !entry.getKey().equals(entry.getValue()))
+            .map(Map.Entry::getValue)
+            .collect(toImmutableList());
+    if (!dryRun && !updatedBatch.isEmpty()) {
+      tm().putAll(updatedBatch);
     }
-    printStream.printf(
-        "%s tokens: %s\n",
-        dryRun ? "Would update" : "Updated",
-        JOINER.join(
-            tokensToSave.stream()
-                .map(AllocationToken::getToken)
-                .sorted()
-                .collect(toImmutableSet())));
-    return batch.size();
+    return updatedBatch.stream().map(AllocationToken::getToken).sorted().collect(toImmutableList());
   }
 }
