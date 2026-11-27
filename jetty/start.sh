@@ -36,6 +36,9 @@ JVM_OPTS=(
     # defense-in-depth for CVE-2026-114938 (JDK-8393212); Base64 throughput
     # impact in Nomulus is negligible.
     -XX:-UseBASE64Intrinsics
+    # Disable server-side TLS session tickets so cached mTLS SslContexts always
+    # perform full handshakes and preserve client intermediate cert chains.
+    -Djdk.tls.server.enableSessionTicketExtension=false
     -Dgoogle.registry.environment="${env}"
     -Djava.util.logging.config.file=/logging.properties
     -jar /usr/local/jetty/start.jar
