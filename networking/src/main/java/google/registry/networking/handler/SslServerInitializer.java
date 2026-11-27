@@ -25,6 +25,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.flogger.FluentLogger;
+import google.registry.networking.module.CertificateSupplierModule.TlsCredentials;
 import google.registry.util.X509Utils.CertificateChainValidationResult;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -32,6 +33,7 @@ import io.netty.channel.ChannelHandler.Sharable;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.OpenSslServerSessionContext;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
@@ -41,7 +43,6 @@ import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.Promise;
-import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
@@ -51,6 +52,7 @@ import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Optional;
 import java.util.function.Supplier;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.X509TrustManager;
@@ -127,29 +129,29 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
   private static final int MAX_LOGGED_HOSTNAMES = 10;
   private static final int MAX_LOGGED_FAILURE_REASON_CHARS = 512;
 
+  private record CachedSslContext(TlsCredentials credentials, SslContext sslContext) {}
+
   private static final FluentLogger logger = FluentLogger.forEnclosingClass();
   private final boolean requireClientCert;
   // TODO(jianglai): Always validate client certs (if required).
   private final boolean validateClientCert;
   private final SslProvider sslProvider;
-  // We use suppliers for the key/cert pair because they are fetched and cached from GCS, and can
-  // change when the artifacts on GCS changes.
-  private final Supplier<PrivateKey> privateKeySupplier;
-  private final Supplier<ImmutableList<X509Certificate>> certificatesSupplier;
+  // We use an atomic supplier for the key/cert bundle because it is fetched and cached from GCS
+  // under a single TTL and can rotate when the PEM artifact on GCS changes.
+  private final Supplier<TlsCredentials> tlsCredentialsSupplier;
   private final Optional<X509TrustManager> trustManager;
+  private volatile CachedSslContext cachedSslContext;
 
   public SslServerInitializer(
       boolean requireClientCert,
       boolean validateClientCert,
       SslProvider sslProvider,
-      Supplier<PrivateKey> privateKeySupplier,
-      Supplier<ImmutableList<X509Certificate>> certificatesSupplier) {
+      Supplier<TlsCredentials> tlsCredentialsSupplier) {
     this(
         requireClientCert,
         validateClientCert,
         sslProvider,
-        privateKeySupplier,
-        certificatesSupplier,
+        tlsCredentialsSupplier,
         requireClientCert ? Optional.of(getDefaultTrustManager()) : Optional.empty());
   }
 
@@ -158,8 +160,7 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
       boolean requireClientCert,
       boolean validateClientCert,
       SslProvider sslProvider,
-      Supplier<PrivateKey> privateKeySupplier,
-      Supplier<ImmutableList<X509Certificate>> certificatesSupplier,
+      Supplier<TlsCredentials> tlsCredentialsSupplier,
       Optional<X509TrustManager> trustManager) {
     logger.atInfo().log("Server SSL Provider: %s", sslProvider);
     checkArgument(
@@ -171,26 +172,60 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
         "Trust manager is required when client certificates are required.");
     this.requireClientCert = requireClientCert;
     this.validateClientCert = validateClientCert;
-    this.sslProvider = sslProvider;
-    this.privateKeySupplier = privateKeySupplier;
-    this.certificatesSupplier = certificatesSupplier;
+    this.sslProvider = checkNotNull(sslProvider, "SSL provider cannot be null");
+    this.tlsCredentialsSupplier =
+        checkNotNull(tlsCredentialsSupplier, "TLS credentials supplier cannot be null");
     this.trustManager = trustManager;
+    if (requireClientCert
+        && !"false"
+            .equalsIgnoreCase(System.getProperty("jdk.tls.server.enableSessionTicketExtension"))) {
+      logger.atWarning().log(
+          "Server-side TLS session tickets are enabled"
+              + " (-Djdk.tls.server.enableSessionTicketExtension=false is not set); resumed mTLS"
+              + " sessions on BoringSSL may omit client intermediate certificates.");
+    }
+  }
+
+  @VisibleForTesting
+  SslContext getOrBuildSslContext() throws SSLException {
+    TlsCredentials credentials =
+        checkNotNull(tlsCredentialsSupplier.get(), "TLS credentials cannot be null");
+    CachedSslContext current = cachedSslContext;
+    if (current != null && current.credentials().equals(credentials)) {
+      return current.sslContext();
+    }
+    synchronized (this) {
+      credentials = checkNotNull(tlsCredentialsSupplier.get(), "TLS credentials cannot be null");
+      current = cachedSslContext;
+      if (current != null && current.credentials().equals(credentials)) {
+        return current.sslContext();
+      }
+      SslContext rebuilt =
+          SslContextBuilder.forServer(
+                  credentials.privateKey(),
+                  credentials.certificates().toArray(new X509Certificate[0]))
+              .sslProvider(sslProvider)
+              .trustManager(InsecureTrustManagerFactory.INSTANCE)
+              .clientAuth(requireClientCert ? ClientAuth.REQUIRE : ClientAuth.NONE)
+              .protocols(SUPPORTED_TLS_VERSIONS)
+              .ciphers(ALLOWED_TLS_CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
+              .build();
+      if (requireClientCert
+          && rebuilt.sessionContext() instanceof OpenSslServerSessionContext openSslContext) {
+        // Netty 4.2 ignores SslContextBuilder.sessionCacheSize(0); disable the server session
+        // cache explicitly (SSL_SESS_CACHE_OFF) so resumed BoringSSL sessions cannot omit client
+        // intermediate certificates and break post-handshake chain validation.
+        openSslContext.setSessionCacheEnabled(false);
+      }
+      logger.atInfo().log("Available Cipher Suites: %s", rebuilt.cipherSuites());
+      cachedSslContext = new CachedSslContext(credentials, rebuilt);
+      return rebuilt;
+    }
   }
 
   @Override
   protected void initChannel(C channel) throws Exception {
-    SslContext sslContext =
-        SslContextBuilder.forServer(
-                privateKeySupplier.get(),
-                certificatesSupplier.get().toArray(new X509Certificate[0]))
-            .sslProvider(sslProvider)
-            .trustManager(InsecureTrustManagerFactory.INSTANCE)
-            .clientAuth(requireClientCert ? ClientAuth.REQUIRE : ClientAuth.NONE)
-            .protocols(SUPPORTED_TLS_VERSIONS)
-            .ciphers(ALLOWED_TLS_CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
-            .build();
-
-    logger.atInfo().log("Available Cipher Suites: %s", sslContext.cipherSuites());
+    SslContext sslContext = getOrBuildSslContext();
     SslHandler sslHandler = sslContext.newHandler(channel.alloc());
     sslHandler.setHandshakeTimeoutMillis(20000);
 
@@ -204,6 +239,12 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
                     if (future.isSuccess()) {
                       try {
                         SSLSession sslSession = sslHandler.engine().getSession();
+                        // Invalidate the server-side session immediately so neither accepted nor
+                        // rejected/error handshakes leave a resumable entry in the stateful cache
+                        // (JDK SSLSessionContext.setSessionCacheSize(0) means unlimited;
+                        // invalidation does not affect this active connection or subsequent reads
+                        // of sslSession metadata).
+                        sslSession.invalidate();
                         Certificate[] peerCertificates = sslSession.getPeerCertificates();
                         X509Certificate clientCertificate = (X509Certificate) peerCertificates[0];
                         String clientCertificateHash = getCertificateHash(clientCertificate);
@@ -219,13 +260,11 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
                         } catch (CertificateNotYetValidException | CertificateExpiredException e) {
                           validityException = e;
                         }
-                        // Note: initChannel builds a fresh SslContext per connection today, so
-                        // cross-connection TLS session resumption does not occur. If SslContext is
-                        // ever cached across connections, BoringSSL (SslProvider.OPENSSL) omits
-                        // intermediate certificates on resumed server sessions
-                        // (SSL_get_peer_cert_chain returns empty), which would flip chainValidated
-                        // to false on resumed 3+ tier chains unless resumption/tickets are disabled
-                        // for mTLS or the validation outcome is cached in SSLSession.
+                        // Server-side session resumption is disabled for mTLS (SSL_SESS_CACHE_OFF
+                        // on OpenSSL, unconditional sslSession.invalidate() above, and
+                        // -Djdk.tls.server.enableSessionTicketExtension=false in production JVM
+                        // flags) so every connection presents the full client certificate chain
+                        // and resumed BoringSSL sessions cannot drop intermediate certificates.
                         CertificateChainValidationResult validationResult =
                             validityException != null
                                 ? CertificateChainValidationResult.failed(
