@@ -66,34 +66,47 @@ public class BlockListFetcher {
   }
 
   LazyBlockList tryFetch(BlockListType blockListType) {
+    HttpsURLConnection connection = null;
+    boolean handedOff = false;
     try {
       URL dataUrl = new URL(blockListUrls.get(blockListType.name()));
       logger.atInfo().log("Downloading from  %s", dataUrl);
-      HttpsURLConnection connection =
-          (HttpsURLConnection) urlConnectionService.createConnection(dataUrl);
+      connection = (HttpsURLConnection) urlConnectionService.createConnection(dataUrl);
       connection.setRequestMethod(HttpMethods.GET);
       connection.setRequestProperty("Authorization", "Bearer " + credential.getAuthToken());
       int code = connection.getResponseCode();
       if (code != SC_OK) {
         String errorDetails = "";
         try (InputStream errorStream = connection.getErrorStream()) {
-          errorDetails = new String(ByteStreams.toByteArray(errorStream), UTF_8);
-        } catch (NullPointerException e) {
-          // No error message.
-        } catch (Exception e) {
+          if (errorStream != null) {
+            errorDetails = new String(ByteStreams.toByteArray(errorStream), UTF_8);
+          }
+        } catch (IOException e) {
           errorDetails = "Failed to retrieve error message: " + e.getMessage();
+        }
+        String responseMessage;
+        try {
+          responseMessage = connection.getResponseMessage();
+        } catch (IOException e) {
+          responseMessage = "Failed to retrieve response message: " + e.getMessage();
         }
         throw new BsaException(
             String.format(
                 "Status code: [%s], error: [%s], details: [%s]",
-                code, connection.getResponseMessage(), errorDetails),
-            /* retriable= */ true);
+                code, responseMessage, errorDetails),
+            BsaException.isRetriableHttpStatus(code));
       }
-      return new LazyBlockList(blockListType, connection);
+      LazyBlockList blockList = new LazyBlockList(blockListType, connection);
+      handedOff = true;
+      return blockList;
     } catch (IOException e) {
       throw new BsaException(e, /* retriable= */ true);
     } catch (GeneralSecurityException e) {
       throw new BsaException(e, /* retriable= */ false);
+    } finally {
+      if (!handedOff && connection != null) {
+        connection.disconnect();
+      }
     }
   }
 
