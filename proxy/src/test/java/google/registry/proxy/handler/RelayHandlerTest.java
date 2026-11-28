@@ -18,13 +18,32 @@ import static com.google.common.truth.Truth.assertThat;
 import static google.registry.proxy.Protocol.PROTOCOL_KEY;
 import static google.registry.proxy.handler.RelayHandler.RELAY_BUFFER_KEY;
 import static google.registry.proxy.handler.RelayHandler.RELAY_CHANNEL_KEY;
+import static google.registry.proxy.handler.RelayHandler.writeToRelayChannel;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.collect.ImmutableList;
 import google.registry.proxy.Protocol;
 import google.registry.proxy.Protocol.BackendProtocol;
 import google.registry.proxy.Protocol.FrontendProtocol;
+import google.registry.proxy.handler.RelayHandler.FullHttpRequestRelayHandler;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.ReferenceCountUtil;
+import java.nio.channels.ClosedChannelException;
 import java.util.ArrayDeque;
+import java.util.Queue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -118,5 +137,84 @@ class RelayHandlerTest {
     assertThat(inboundChannel.writeInbound(inboundMessage)).isFalse();
     // Inbound channel is closed.
     assertThat(inboundChannel.isActive()).isFalse();
+  }
+
+  private static FullHttpRequest makePostRequest(String body, String bearerToken) {
+    byte[] bytes = body.getBytes(UTF_8);
+    FullHttpRequest request =
+        new DefaultFullHttpRequest(
+            HttpVersion.HTTP_1_1, HttpMethod.POST, "/_dr/epp", Unpooled.wrappedBuffer(bytes));
+    request
+        .headers()
+        .set(HttpHeaderNames.HOST, "localhost")
+        .set(HttpHeaderNames.AUTHORIZATION, "Bearer " + bearerToken)
+        .setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+    return request;
+  }
+
+  private static void drainOutboundToServer(EmbeddedChannel client, EmbeddedChannel server) {
+    ByteBuf encoded;
+    while ((encoded = client.readOutbound()) != null) {
+      server.writeInbound(encoded);
+    }
+  }
+
+  @Test
+  void testSuccess_httpRequestRetry_preservesFullBodyAfterEncoderConsumesBuffer() {
+    EmbeddedChannel frontend = new EmbeddedChannel(new FullHttpRequestRelayHandler());
+    // Outbound sink fails after HttpClientCodec has already encoded (and consumed) the body.
+    EmbeddedChannel failingBackend =
+        new EmbeddedChannel(
+            new ChannelOutboundHandlerAdapter() {
+              @Override
+              public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                ReferenceCountUtil.release(msg);
+                promise.setFailure(new ClosedChannelException());
+              }
+            },
+            new HttpClientCodec());
+    frontend.attr(RELAY_CHANNEL_KEY).set(failingBackend);
+    frontend.attr(RELAY_BUFFER_KEY).set(new ArrayDeque<>());
+    frontend.attr(PROTOCOL_KEY).set(frontendProtocol);
+    failingBackend.attr(PROTOCOL_KEY).set(backendProtocol);
+
+    String payload1 = "x".repeat(100);
+    FullHttpRequest request1 = makePostRequest(payload1, "secret-token-1");
+    assertThat(frontend.writeInbound(request1)).isFalse();
+
+    Queue<Object> relayBuffer = frontend.attr(RELAY_BUFFER_KEY).get();
+    assertThat(relayBuffer).hasSize(1);
+
+    // Reconnect to a healthy backend channel and replay buffered messages, then send a 2nd request.
+    EmbeddedChannel healthyBackend = new EmbeddedChannel(new HttpClientCodec());
+    healthyBackend.attr(PROTOCOL_KEY).set(backendProtocol);
+    frontend.attr(RELAY_CHANNEL_KEY).set(healthyBackend);
+    Object[] buffered = relayBuffer.toArray();
+    relayBuffer.clear();
+    for (Object msg : buffered) {
+      writeToRelayChannel(frontend, healthyBackend, msg, true);
+    }
+
+    FullHttpRequest request2 = makePostRequest("<epp><hello/></epp>", "secret-token-2");
+    assertThat(frontend.writeInbound(request2)).isFalse();
+
+    EmbeddedChannel httpServer =
+        new EmbeddedChannel(new HttpServerCodec(), new HttpObjectAggregator(512 * 1024));
+    drainOutboundToServer(healthyBackend, httpServer);
+
+    FullHttpRequest decoded1 = httpServer.readInbound();
+    FullHttpRequest decoded2 = httpServer.readInbound();
+    assertThat(decoded1).isNotNull();
+    assertThat(decoded1.content().readableBytes()).isEqualTo(100);
+    assertThat(decoded1.content().toString(UTF_8)).isEqualTo(payload1);
+    assertThat(decoded2).isNotNull();
+    assertThat(decoded2.content().toString(UTF_8)).isEqualTo("<epp><hello/></epp>");
+    assertThat(decoded2.headers().get(HttpHeaderNames.AUTHORIZATION))
+        .isEqualTo("Bearer secret-token-2");
+
+    decoded1.release();
+    decoded2.release();
+    assertThat(request1.refCnt()).isEqualTo(0);
+    assertThat(request2.refCnt()).isEqualTo(0);
   }
 }

@@ -19,6 +19,7 @@ import static com.google.common.base.Strings.nullToEmpty;
 import static google.registry.xml.ValidationMode.STRICT;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import com.google.common.base.Ascii;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -60,6 +61,14 @@ public class XmlTransformer {
 
   /** Default for {@link StreamSource#setSystemId(String)} so error reporting works. */
   private static final String SYSTEM_ID = "<default system id>";
+
+  /**
+   * Maximum character length for parser/schema detail messages included in {@link XmlException}.
+   *
+   * <p>Caps reflected literal values from XSD facet errors so oversized invalid elements cannot
+   * amplify EPP error responses past proxy aggregation limits or echo arbitrary payloads.
+   */
+  private static final int MAX_PARSE_ERROR_DETAIL_LENGTH = 256;
 
   /** A transformer factory for the {@link #prettyPrint} method. */
   private static final TransformerFactory transformerFactory = createTransformerFactory();
@@ -161,7 +170,10 @@ public class XmlTransformer {
                 "Syntax error at line %d, column %d: %s",
                 sae.getLineNumber(),
                 sae.getColumnNumber(),
-                nullToEmpty(sae.getMessage()).replace("&quot;", "")));
+                Ascii.truncate(
+                    nullToEmpty(sae.getMessage()).replace("&quot;", ""),
+                    MAX_PARSE_ERROR_DETAIL_LENGTH,
+                    "...")));
       }
       // These get thrown for attempted XXE attacks.
       if (e.getLinkedException() instanceof XMLStreamException xse) {
@@ -170,10 +182,13 @@ public class XmlTransformer {
                 "Syntax error at line %d, column %d: %s",
                 xse.getLocation().getLineNumber(),
                 xse.getLocation().getColumnNumber(),
-                nullToEmpty(xse.getMessage())
-                    .replaceAll(
-                        "^.*\nMessage: ", "") // Strip an ugly prefix from XMLStreamException.
-                    .replace("&quot;", "")));
+                Ascii.truncate(
+                    nullToEmpty(xse.getMessage())
+                        .replaceAll(
+                            "^.*\nMessage: ", "") // Strip an ugly prefix from XMLStreamException.
+                        .replace("&quot;", ""),
+                    MAX_PARSE_ERROR_DETAIL_LENGTH,
+                    "...")));
       }
       throw new XmlException(e);
     } catch (JAXBException | XMLStreamException | IOException e) {

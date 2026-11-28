@@ -18,6 +18,7 @@ import static google.registry.proxy.Protocol.PROTOCOL_KEY;
 
 import com.google.common.flogger.FluentLogger;
 import google.registry.proxy.handler.QuotaHandler.OverQuotaException;
+import io.netty.buffer.ByteBufHolder;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -27,7 +28,6 @@ import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.util.Attribute;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.ReferenceCounted;
 import jakarta.inject.Inject;
 import java.util.Deque;
 import java.util.Queue;
@@ -87,18 +87,15 @@ public class RelayHandler<I> extends SimpleChannelInboundHandler<I> {
 
   public static void writeToRelayChannel(
       Channel channel, Channel relayChannel, Object msg, boolean retry) {
-    // If the message is reference counted, its internal buffer that holds the data will be freed by
-    // Netty when the reference count reduce to zero. When this message is written to the relay
-    // channel, regardless of whether it is successful or not, its reference count will be reduced
-    // to zero and its buffer will be freed. After the buffer is freed, the message cannot be used
-    // anymore, even if in Java's eye the object still exist, its content is gone. We increment a
-    // count here so that the message can be retried, in case the relay is not successful.
-    if (msg instanceof ReferenceCounted referenceCounted) {
-      referenceCounted.retain();
-    }
+    // Duplicate ByteBuf-backed messages so outbound encoders (HttpObjectEncoder, SslHandler)
+    // advance an independent readerIndex while preserving the original payload for retries.
+    Object msgToWrite =
+        (msg instanceof ByteBufHolder byteBufHolder)
+            ? byteBufHolder.retainedDuplicate()
+            : ReferenceCountUtil.retain(msg);
     ChannelFuture unusedFuture =
         relayChannel
-            .writeAndFlush(msg)
+            .writeAndFlush(msgToWrite)
             .addListener(
                 future -> {
                   if (!future.isSuccess()) {
