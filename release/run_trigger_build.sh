@@ -14,23 +14,20 @@
 # limitations under the License.
 #
 # This script runs a build through a manual Cloud Build trigger of this
-# repository, and waits for it to finish. Unlike a build of an uploaded tree, a
+# repository and waits for it to finish. Unlike a build of an uploaded tree, a
 # trigger build records the source repository, the commit and the config file
 # in the build provenance of its images.
 #
 # release/cloudbuild-release.yaml uses it to build the images of a release
-# through the nomulus-images or proxy-images trigger at the release commit, and
-# waits for that build before it promotes the images.
+# through the nomulus-images or proxy-images trigger at the release commit,
+# before promoting them.
 #
 # Usage:
-#   run_trigger_build.sh start <trigger> <commit_sha> <tag_name>
+#   run_trigger_build.sh <trigger> <commit_sha> <tag_name>
 #     Runs <trigger> at <commit_sha>, a full commit SHA of 40 lowercase hex
-#     digits, with TAG_NAME=<tag_name>. Prints only the build ID on stdout, so
-#     that callers can capture it, and logs the build's log URL on stderr.
-#   run_trigger_build.sh wait <build_id>
-#     Checks the status of the build every 30 seconds until the build ends.
-#     Succeeds if the build succeeds. Fails if the build fails, or if its status
-#     can't be read 10 times in a row. Logs on stderr.
+#     digits, with TAG_NAME=<tag_name>, then checks its status every 30 seconds
+#     until the build ends. Succeeds if the build succeeds. Fails if the build
+#     fails, or if its status can't be read 10 times in a row.
 
 set -e
 
@@ -45,8 +42,7 @@ readonly MAX_FAILED_CHECKS=10
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 start <trigger> <commit_sha> <tag_name>
-  $0 wait <build_id>
+  $0 <trigger> <commit_sha> <tag_name>
 EOF
   exit 1
 }
@@ -65,44 +61,15 @@ log_url() {
   echo "${url:-(log URL unavailable)}"
 }
 
-start_build() {
-  (( $# == 3 )) || usage
-  local trigger="$1" commit_sha="$2" tag_name="$3" build_id
-  if [[ ! "${commit_sha}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "<commit_sha> must be 40 lowercase hex digits, not '${commit_sha}'." \
-      "Manual runs of cloudbuild-release.yaml must set COMMIT_SHA." >&2
-    exit 1
-  fi
-  if [[ -z "${tag_name}" ]]; then
-    echo "<tag_name> must not be empty." >&2
-    exit 1
-  fi
-  build_id="$(gcloud builds triggers run "${trigger}" --region="${REGION}" \
-    --sha="${commit_sha}" --substitutions="TAG_NAME=${tag_name}" \
-    --format='value(metadata.build.id)')"
-  if [[ -z "${build_id}" ]]; then
-    echo "Trigger ${trigger} returned no build ID." >&2
-    exit 1
-  fi
-  echo "Started build ${build_id} of trigger ${trigger} at ${commit_sha}:" \
-    "$(log_url "${build_id}")" >&2
-  echo "${build_id}"
-}
-
 wait_for_build() {
-  (( $# == 1 )) || usage
   local build_id="$1" status failed_checks=0
-  if [[ -z "${build_id}" ]]; then
-    echo "<build_id> must not be empty." >&2
-    exit 1
-  fi
   while true; do
     if ! status="$(describe_build "${build_id}" status)"; then
       status='(describe failed)'
     fi
     case "${status}" in
       SUCCESS)
-        echo "Build ${build_id} succeeded." >&2
+        echo "Build ${build_id} succeeded."
         return 0
         ;;
       FAILURE|INTERNAL_ERROR|TIMEOUT|CANCELLED|EXPIRED)
@@ -113,7 +80,7 @@ wait_for_build() {
       QUEUED|PENDING|WORKING)
         failed_checks=0
         echo "Build ${build_id} is ${status}; checking again in" \
-          "${POLL_SECONDS}s." >&2
+          "${POLL_SECONDS}s."
         ;;
       *)
         # describe failed, or printed nothing, STATUS_UNKNOWN or a status that
@@ -134,11 +101,32 @@ wait_for_build() {
   done
 }
 
-(( $# >= 1 )) || usage
-subcommand="$1"
-shift
-case "${subcommand}" in
-  start) start_build "$@" ;;
-  wait) wait_for_build "$@" ;;
-  *) usage ;;
-esac
+(( $# == 3 )) || usage
+trigger="$1"
+commit_sha="$2"
+tag_name="$3"
+
+if [[ -z "${trigger}" ]]; then
+  echo "<trigger> must not be empty." >&2
+  exit 1
+fi
+if [[ ! "${commit_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "<commit_sha> must be 40 lowercase hex digits, not '${commit_sha}'." \
+    "Manual runs of cloudbuild-release.yaml must set COMMIT_SHA." >&2
+  exit 1
+fi
+if [[ -z "${tag_name}" ]]; then
+  echo "<tag_name> must not be empty." >&2
+  exit 1
+fi
+
+build_id="$(gcloud builds triggers run "${trigger}" --region="${REGION}" \
+  --sha="${commit_sha}" --substitutions="TAG_NAME=${tag_name}" \
+  --format='value(metadata.build.id)')"
+if [[ -z "${build_id}" ]]; then
+  echo "Trigger ${trigger} returned no build ID." >&2
+  exit 1
+fi
+echo "Started build ${build_id} of trigger ${trigger} at ${commit_sha}:" \
+  "$(log_url "${build_id}")"
+wait_for_build "${build_id}"
