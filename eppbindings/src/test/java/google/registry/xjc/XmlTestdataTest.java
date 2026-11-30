@@ -51,6 +51,49 @@ class XmlTestdataTest {
     assertThat(thrown).hasMessageThat().contains("dcp}' is expected");
   }
 
+  @Test
+  void testInvalid_oversizedFacetValue_truncatesErrorDetail() {
+    String oversized = "X".repeat(10000) + "SHOULD_BE_TRUNCATED";
+    String xml =
+        """
+        <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+        <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
+          <command>
+            <logout/>
+            <clTRID>%s</clTRID>
+          </command>
+        </epp>
+        """
+            .formatted(oversized);
+    XmlException thrown =
+        assertThrows(
+            XmlException.class,
+            () -> unmarshal(XjcObject.class, new ByteArrayInputStream(xml.getBytes(UTF_8))));
+    assertThat(thrown).hasMessageThat().startsWith("Syntax error at line ");
+    assertThat(thrown).hasMessageThat().endsWith("...");
+    assertThat(thrown).hasMessageThat().doesNotContain("SHOULD_BE_TRUNCATED");
+  }
+
+  @Test
+  void testInvalid_oversizedStreamException_truncatesErrorDetail() {
+    String oversizedEntity = "X".repeat(500) + "SHOULD_BE_TRUNCATED";
+    String xml =
+        """
+        <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+        <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
+          <hello/>&%s;
+        </epp>
+        """
+            .formatted(oversizedEntity);
+    XmlException thrown =
+        assertThrows(
+            XmlException.class,
+            () -> unmarshal(XjcObject.class, new ByteArrayInputStream(xml.getBytes(UTF_8))));
+    assertThat(thrown).hasMessageThat().startsWith("Syntax error at line ");
+    assertThat(thrown).hasMessageThat().endsWith("...");
+    assertThat(thrown).hasMessageThat().doesNotContain("SHOULD_BE_TRUNCATED");
+  }
+
   @SuppressWarnings("unused")
   static Stream<Arguments> provideTestCombinations() {
     return Stream.of(
