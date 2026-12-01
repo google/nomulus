@@ -15,7 +15,7 @@
 package google.registry.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
+import static google.registry.flows.domain.DomainFlowUtils.algorithmIsInvalid;
 import static google.registry.util.PreconditionsUtils.checkArgumentPresent;
 
 import com.beust.jcommander.IStringConverter;
@@ -23,7 +23,6 @@ import com.google.common.base.Ascii;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Splitter;
 import com.google.common.io.BaseEncoding;
-import google.registry.flows.domain.DomainFlowUtils;
 import google.registry.model.domain.secdns.DomainDsData;
 import java.util.List;
 
@@ -47,7 +46,7 @@ record DsRecord(int keyTag, int alg, int digestType, String digest) {
           String.format("DS record has an invalid digest length: %s", digest));
     }
 
-    if (tm().reTransact(() -> DomainFlowUtils.algorithmIsInvalid(alg))) {
+    if (algorithmIsInvalid(alg)) {
       throw new IllegalArgumentException(
           String.format("DS record uses an unrecognized algorithm: %d", alg));
     }

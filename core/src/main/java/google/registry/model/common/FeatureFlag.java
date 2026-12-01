@@ -84,13 +84,20 @@ public class FeatureFlag extends ImmutableObject implements Buildable {
      * @deprecated Legacy drop list mode in {@code ExportDomainListsAction} is removed; upcoming
      *     drops are exported via {@code ExportDropListAction}.
      */
+    // TODO(b/591120684): Remove after deleting this flag's rows from all environments.
     @Deprecated
     INCLUDE_PENDING_DELETE_DATE_FOR_DOMAINS(FeatureStatus.INACTIVE),
 
     /** If we're prohibiting the inclusion of the contact object URI on login. */
     PROHIBIT_CONTACT_OBJECTS_ON_LOGIN(FeatureStatus.INACTIVE),
 
-    /** If we're prohibiting insecure algorithms as detailed by RFC 9904. */
+    /**
+     * If we're prohibiting insecure algorithms as detailed by RFC 9904.
+     *
+     * @deprecated RFC 9904 prohibitions are now always enforced and this flag is no longer read.
+     */
+    // TODO(b/591120684): Remove after deleting this flag's rows from all environments.
+    @Deprecated
     FORBID_INSECURE_ALGORITHMS_RFC_9904(FeatureStatus.INACTIVE),
 
     /** If we're using secure random base64 encoded server TRIDs. */
