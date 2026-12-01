@@ -24,7 +24,6 @@ import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.collect.Sets.union;
 import static google.registry.bsa.persistence.BsaLabelUtils.isLabelBlocked;
-import static google.registry.model.common.FeatureFlag.FeatureName.FORBID_INSECURE_ALGORITHMS_RFC_9904;
 import static google.registry.model.domain.Domain.MAX_REGISTRATION_YEARS;
 import static google.registry.model.domain.token.AllocationToken.TokenType.REGISTER_BSA;
 import static google.registry.model.tld.Tld.TldState.GENERAL_AVAILABILITY;
@@ -75,7 +74,6 @@ import google.registry.model.EppResource;
 import google.registry.model.billing.BillingBase.Flag;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingRecurrence;
-import google.registry.model.common.FeatureFlag;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.DomainCommand.Create;
 import google.registry.model.domain.DomainCommand.CreateOrUpdate;
@@ -369,15 +367,12 @@ public class DomainFlowUtils {
                 "Domain contains DS record(s) with an invalid algorithm wire value: %s",
                 invalidAlgorithms));
       }
-      boolean forbidInsecureTypes = FeatureFlag.isActiveNow(FORBID_INSECURE_ALGORITHMS_RFC_9904);
       ImmutableList<DomainDsData> invalidDigestTypes =
           dsData.stream()
               .filter(
                   ds -> {
                     Optional<DigestType> digestType = DigestType.fromWireValue(ds.getDigestType());
-                    return digestType
-                        .map(type -> forbidInsecureTypes && !type.isAllowedInRfc9904())
-                        .orElse(true);
+                    return digestType.map(type -> !type.isAllowedInRfc9904()).orElse(true);
                   })
               .collect(toImmutableList());
       if (!invalidDigestTypes.isEmpty()) {
@@ -407,8 +402,7 @@ public class DomainFlowUtils {
     if (alg > 255 || alg < 0) {
       return true;
     }
-    if (DomainDsData.FORBIDDEN_ALGORITHMS.contains(alg)
-        && FeatureFlag.isActiveNow(FORBID_INSECURE_ALGORITHMS_RFC_9904)) {
+    if (DomainDsData.FORBIDDEN_ALGORITHMS.contains(alg)) {
       return true;
     }
     // Algorithms that are reserved or unassigned will just return a string representation of their
