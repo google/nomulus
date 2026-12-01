@@ -33,10 +33,17 @@ public final class Modules {
   /** Dagger module for {@link UrlConnectionService}. */
   @Module
   public static final class UrlConnectionServiceModule {
+    // Default HTTP timeouts to prevent unresponsive peers from hanging worker threads indefinitely
+    // (SO_TIMEOUT applies per socket read, so large streaming downloads continue as data arrives).
+    static final int DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+    static final int DEFAULT_READ_TIMEOUT_MS = 60_000;
+
     @Provides
     static UrlConnectionService provideUrlConnectionService() {
       return url -> {
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setConnectTimeout(DEFAULT_CONNECT_TIMEOUT_MS);
+        connection.setReadTimeout(DEFAULT_READ_TIMEOUT_MS);
         if (connection instanceof HttpsURLConnection httpsConnection) {
           SSLContext tls13Context = SSLContext.getInstance("TLSv1.3");
           tls13Context.init(null, null, null);

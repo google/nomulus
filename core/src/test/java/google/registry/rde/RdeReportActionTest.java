@@ -55,6 +55,7 @@ import google.registry.xml.XmlException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -147,11 +148,14 @@ public class RdeReportActionTest {
     assertThat(response.getPayload()).isEqualTo("OK test 2006-06-06T00:00:00Z\n");
 
     // Verify the HTTP request was correct.
+    verify(httpUrlConnection).setConnectTimeout(RdeReporter.CONNECT_TIMEOUT_MS);
+    verify(httpUrlConnection).setReadTimeout(RdeReporter.READ_TIMEOUT_MS);
     verify(httpUrlConnection).setRequestMethod("PUT");
     assertThat(httpUrlConnection.getURL().getProtocol()).isEqualTo("https");
     assertThat(httpUrlConnection.getURL().getPath()).endsWith("/test/20101017001");
     verify(httpUrlConnection).setRequestProperty("Content-Type", "text/xml; charset=utf-8");
     verify(httpUrlConnection).setRequestProperty("Authorization", "Basic dGVzdF9yeTpmb28=");
+    verify(httpUrlConnection).disconnect();
 
     // Verify the payload XML was the same as what's in testdata/report.xml.
     XjcRdeReportReport report = parseReport(connectionOutputStream.toByteArray());
@@ -169,11 +173,14 @@ public class RdeReportActionTest {
     assertThat(response.getPayload()).isEqualTo("OK test 2006-06-06T00:00:00Z\n");
 
     // Verify the HTTP request was correct.
+    verify(httpUrlConnection).setConnectTimeout(RdeReporter.CONNECT_TIMEOUT_MS);
+    verify(httpUrlConnection).setReadTimeout(RdeReporter.READ_TIMEOUT_MS);
     verify(httpUrlConnection).setRequestMethod("PUT");
     assertThat(httpUrlConnection.getURL().getProtocol()).isEqualTo("https");
     assertThat(httpUrlConnection.getURL().getPath()).endsWith("/test/20101017001");
     verify(httpUrlConnection).setRequestProperty("Content-Type", "text/xml; charset=utf-8");
     verify(httpUrlConnection).setRequestProperty("Authorization", "Basic dGVzdF9yeTpmb28=");
+    verify(httpUrlConnection).disconnect();
 
     // Verify the payload XML was the same as what's in testdata/report.xml.
     XjcRdeReportReport report = parseReport(connectionOutputStream.toByteArray());
@@ -214,11 +221,14 @@ public class RdeReportActionTest {
     assertThat(response.getPayload()).isEqualTo("OK test 2006-06-06T00:00:00Z\n");
 
     // Verify the HTTP request was correct.
+    verify(httpUrlConnection).setConnectTimeout(RdeReporter.CONNECT_TIMEOUT_MS);
+    verify(httpUrlConnection).setReadTimeout(RdeReporter.READ_TIMEOUT_MS);
     verify(httpUrlConnection).setRequestMethod("PUT");
     assertThat(httpUrlConnection.getURL().getProtocol()).isEqualTo("https");
     assertThat(httpUrlConnection.getURL().getPath()).endsWith("/test/20101017001");
     verify(httpUrlConnection).setRequestProperty("Content-Type", "text/xml; charset=utf-8");
     verify(httpUrlConnection).setRequestProperty("Authorization", "Basic dGVzdF9yeTpmb28=");
+    verify(httpUrlConnection).disconnect();
 
     // Verify the payload XML was the same as what's in testdata/report.xml.
     XjcRdeReportReport report = parseReport(connectionOutputStream.toByteArray());
@@ -284,6 +294,19 @@ public class RdeReportActionTest {
             UrlConnectionException.class, () -> createAction().runWithLock(loadRdeReportCursor()));
     verify(httpUrlConnection, times(0)).getInputStream();
     assertThat(thrown).hasMessageThat().contains("PUT failed");
+  }
+
+  @Test
+  void testRunWithLock_setPayloadFails_disconnectsConnection() throws Exception {
+    when(httpUrlConnection.getOutputStream())
+        .thenThrow(new SocketTimeoutException("connect timed out"));
+    SocketTimeoutException thrown =
+        assertThrows(
+            SocketTimeoutException.class, () -> createAction().runWithLock(loadRdeReportCursor()));
+    assertThat(thrown).hasMessageThat().isEqualTo("connect timed out");
+    verify(httpUrlConnection).setConnectTimeout(RdeReporter.CONNECT_TIMEOUT_MS);
+    verify(httpUrlConnection).setReadTimeout(RdeReporter.READ_TIMEOUT_MS);
+    verify(httpUrlConnection).disconnect();
   }
 
   private Instant loadRdeReportCursor() {

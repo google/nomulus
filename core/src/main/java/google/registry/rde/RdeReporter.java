@@ -59,6 +59,12 @@ public class RdeReporter {
    */
   private static final MediaType MEDIA_TYPE = MediaType.XML_UTF_8;
 
+  // Keep connect + read timeouts strictly below rdeReportLockTimeout minus LOCK_TIMEOUT_FUDGE
+  // (60s - 5s = 55s) so network hangs surface as SocketTimeoutException and release the lock
+  // cleanly before the lease expires.
+  static final int CONNECT_TIMEOUT_MS = 15_000;
+  static final int READ_TIMEOUT_MS = 30_000;
+
   @Inject UrlConnectionService urlConnectionService;
 
   @Inject @Config("rdeReportUrlPrefix") String reportUrlPrefix;
@@ -75,15 +81,17 @@ public class RdeReporter {
     // Send a PUT request to ICANN's HTTPS server.
     URL url = makeReportUrl(header.getTld(), report.getId());
     String username = header.getTld() + "_ry";
-    logger.atInfo().log("Sending report:\n%s", new String(reportBytes, UTF_8));
+    logger.atInfo().log("Sending report to %s:\n%s", url, new String(reportBytes, UTF_8));
     HttpURLConnection connection = urlConnectionService.createConnection(url);
-    connection.setRequestMethod(HttpMethods.PUT);
-    setBasicAuth(connection, username, password);
-    setPayload(connection, reportBytes, MEDIA_TYPE.toString());
     int responseCode;
     byte[] responseBytes;
 
     try {
+      connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
+      connection.setReadTimeout(READ_TIMEOUT_MS);
+      connection.setRequestMethod(HttpMethods.PUT);
+      setBasicAuth(connection, username, password);
+      setPayload(connection, reportBytes, MEDIA_TYPE.toString());
       responseCode = connection.getResponseCode();
       if (responseCode != SC_OK && responseCode != SC_BAD_REQUEST) {
         logger.atWarning().log("Connection to RDE report server failed: %d", responseCode);
