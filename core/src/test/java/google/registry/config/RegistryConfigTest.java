@@ -17,6 +17,7 @@ package google.registry.config;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.config.RegistryConfig.CONFIG_SETTINGS;
 import static google.registry.config.RegistryConfig.ConfigModule.provideDomainWatcherTlds;
+import static google.registry.config.RegistryConfig.ConfigModule.provideRdeReportUrlPrefix;
 import static google.registry.config.RegistryConfig.ConfigModule.provideReservedTermsExportDisclaimer;
 
 import com.google.common.collect.ImmutableList;
@@ -51,5 +52,11 @@ class RegistryConfigTest {
     settings.misc.domainWatcherTlds = ImmutableList.of("Google", ".YouTube", "みんな");
     assertThat(provideDomainWatcherTlds(settings))
         .containsExactly("google", "youtube", "xn--q9jyb4c");
+  }
+
+  @Test
+  void test_rdeReportUrlPrefix_usesStandardHttpsPort() {
+    assertThat(provideRdeReportUrlPrefix(CONFIG_SETTINGS.get()))
+        .isEqualTo("https://test-ry-api.icann.org/report/registry-escrow-report");
   }
 }
