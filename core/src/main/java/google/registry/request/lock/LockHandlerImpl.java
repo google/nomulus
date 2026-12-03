@@ -87,18 +87,13 @@ public class LockHandlerImpl implements LockHandler {
               new LockingCallable(callable, lockAcquirer, sanitizedTld, leaseLength, lockNames),
               leaseLength.minus(LOCK_TIMEOUT_FUDGE).toMillis(),
               TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      throw createTimeoutException(e, startTime, sanitizedTld, lockNames);
     } catch (ExecutionException | UncheckedExecutionException e) {
       // Unwrap the execution exception and throw its root cause.
       Throwable cause = e.getCause();
       if (cause instanceof TimeoutException) {
-        throw new RuntimeException(
-            String.format(
-                "Execution on locks '%s' for TLD '%s' timed out after %s; started at %s",
-                Joiner.on(", ").join(lockNames),
-                Optional.ofNullable(sanitizedTld).orElse("(null)"),
-                Duration.between(startTime, clock.now()),
-                startTime),
-            cause);
+        throw createTimeoutException(cause, startTime, sanitizedTld, lockNames);
       }
       throwIfUnchecked(cause);
       throw new RuntimeException(cause);
@@ -106,6 +101,18 @@ public class LockHandlerImpl implements LockHandler {
       throwIfUnchecked(e);
       throw new RuntimeException(e);
     }
+  }
+
+  private RuntimeException createTimeoutException(
+      Throwable cause, Instant startTime, @Nullable String sanitizedTld, String[] lockNames) {
+    return new RuntimeException(
+        String.format(
+            "Execution on locks '%s' for TLD '%s' timed out after %s; started at %s",
+            Joiner.on(", ").join(lockNames),
+            Optional.ofNullable(sanitizedTld).orElse("(null)"),
+            Duration.between(startTime, clock.now()),
+            startTime),
+        cause);
   }
 
   /** Allows injection of mock Lock in tests. */

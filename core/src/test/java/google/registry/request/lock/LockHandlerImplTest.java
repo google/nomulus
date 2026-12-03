@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.Test;
@@ -107,6 +108,37 @@ final class LockHandlerImplTest {
   }
 
   @Test
+  void testLockSucceeds_timeLimiterTimeoutException() {
+    Lock lock = mock(Lock.class);
+    // 5s LOCK_TIMEOUT_FUDGE + 200ms effective SimpleTimeLimiter timeout.
+    Duration shortLease = Duration.ofMillis(5200);
+    CountDownLatch blockLatch = new CountDownLatch(1);
+    try {
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  createTestLockHandler(lock, shortLease)
+                      .executeWithLocks(
+                          () -> {
+                            blockLatch.await();
+                            return null;
+                          },
+                          "tld",
+                          shortLease,
+                          "resourceName"));
+      assertThat(thrown).hasCauseThat().isInstanceOf(TimeoutException.class);
+      assertThat(thrown)
+          .hasMessageThat()
+          .isEqualTo(
+              "Execution on locks 'resourceName' for TLD 'tld'"
+                  + " timed out after PT0S; started at 2001-08-29T12:20:00Z");
+    } finally {
+      blockLatch.countDown();
+    }
+  }
+
+  @Test
   void testLockSucceeds_checkedException() {
     Lock lock = mock(Lock.class);
     Exception expectedException = new Exception("test");
@@ -127,6 +159,11 @@ final class LockHandlerImplTest {
   }
 
   private LockHandler createTestLockHandler(@Nullable Lock acquiredLock) {
+    return createTestLockHandler(acquiredLock, ONE_DAY);
+  }
+
+  private LockHandler createTestLockHandler(
+      @Nullable Lock acquiredLock, Duration expectedLeaseLength) {
     return new LockHandlerImpl(clock) {
       private static final long serialVersionUID = 0L;
 
@@ -134,7 +171,7 @@ final class LockHandlerImplTest {
       Optional<Lock> acquire(String resourceName, String tld, Duration leaseLength) {
         assertThat(resourceName).isEqualTo("resourceName");
         assertThat(tld).isEqualTo("tld");
-        assertThat(leaseLength).isEqualTo(ONE_DAY);
+        assertThat(leaseLength).isEqualTo(expectedLeaseLength);
         return Optional.ofNullable(acquiredLock);
       }
     };
