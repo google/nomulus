@@ -27,11 +27,16 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.net.MediaType;
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import google.registry.request.HttpException.BadRequestException;
 import google.registry.request.HttpException.PayloadTooLargeException;
 import google.registry.request.HttpException.UnsupportedMediaTypeException;
 import google.registry.tools.GsonUtils;
+import jakarta.inject.Singleton;
+import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
+import java.lang.reflect.Method;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /** Unit tests for {@link RequestModule}. */
@@ -122,5 +127,34 @@ final class RequestModuleTest {
             PayloadTooLargeException.class,
             () -> provideJsonBody(providePayloadAsString(providePayloadAsBytes(req), req), GSON));
     assertThat(thrown).hasMessageThat().contains("exceeds limit");
+  }
+
+  @Test
+  void testPayloadProvidersAreUnscoped() throws Exception {
+    for (Method method : RequestModule.class.getDeclaredMethods()) {
+      if (method.getName().equals("providePayloadAsBytes")
+          || method.getName().equals("providePayloadAsString")
+          || method.getName().equals("providePayloadAsByteString")
+          || method.getName().equals("provideJsonBody")) {
+        assertThat(method.isAnnotationPresent(RequestScope.class)).isFalse();
+        assertThat(method.isAnnotationPresent(Singleton.class)).isFalse();
+      }
+    }
+  }
+
+  @Test
+  void testProvidePayloadAsBytes_secondReadDrainsServletInputStream() throws Exception {
+    HttpServletRequest req = mock(HttpServletRequest.class);
+    ServletInputStream stream = createServletInputStream("{\"k\":\"v\"}".getBytes(UTF_8));
+    when(req.getContentLengthLong()).thenReturn(-1L);
+    when(req.getInputStream()).thenReturn(stream);
+
+    Optional<JsonElement> first =
+        provideJsonBody(providePayloadAsString(providePayloadAsBytes(req), req), GSON);
+    Optional<JsonElement> second =
+        provideJsonBody(providePayloadAsString(providePayloadAsBytes(req), req), GSON);
+
+    assertThat(first).isPresent();
+    assertThat(second).isEmpty();
   }
 }
