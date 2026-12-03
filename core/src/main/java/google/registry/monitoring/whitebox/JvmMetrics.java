@@ -27,7 +27,23 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
 import java.lang.management.MemoryUsage;
 
-/** Exposes JVM metrics. */
+/**
+ * Exposes JVM memory gauges ({@code /jvm/memory/used}, {@code /jvm/memory/committed}, and {@code
+ * /jvm/memory/max}) labeled by {@code type} ({@code "heap"} or {@code "non_heap"}).
+ *
+ * <p>Notes for callers and alerting queries (emitted on the {@code gke_container} monitored
+ * resource):
+ *
+ * <ul>
+ *   <li>Always filter by {@code type="heap"} when computing heap utilization. Unfiltered queries
+ *       mix in {@code type="non_heap"}, whose {@code /jvm/memory/max} reports {@code -1} whenever
+ *       {@code -XX:MaxMetaspaceSize} is unset (see {@link MemoryUsage#getMax()}).
+ *   <li>Divide {@code used} by {@code max} (guarding {@code max > 0}), not by {@code committed}.
+ *       Under {@code -XX:InitialRAMPercentage} without a fixed {@code -Xms}/{@code -XX:MinHeapSize}
+ *       floor, the JVM garbage collector returns unused committed heap to the OS, so {@code
+ *       committed} can shrink well below {@code max} on low-load services.
+ * </ul>
+ */
 @Singleton
 class JvmMetrics {
 

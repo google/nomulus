@@ -93,6 +93,38 @@ steps:
       fi
     done
 
+# Verify every referenced Cloud Monitoring alert policy exists and is enabled.
+# Cloud Deploy's canary analyzer queries ListAlerts without GetAlertPolicy, so
+# deleted, recreated, or disabled policy IDs fail open silently.
+- name: 'gcr.io/cloud-builders/gcloud'
+  entrypoint: /bin/bash
+  args:
+  - -c
+  - |
+    set -e
+    policies=$(
+      grep -v '^[[:space:]]*#' release/clouddeploy/delivery-pipeline.yaml \
+        | grep -oE 'projects/[^]"'\''[:space:],]+/alertPolicies/[0-9]+' \
+        | sort -u || true
+    )
+    if [ -n "$policies" ]; then
+      failed=0
+      for policy in $policies; do
+        if ! enabled=$(gcloud monitoring policies describe "$policy" --format='value(enabled)'); then
+          echo "ERROR: Cloud Monitoring alert policy not found or inaccessible: $policy" >&2
+          failed=1
+        elif [ "$(printf '%s' "$enabled" | tr '[:upper:]' '[:lower:]')" != "true" ]; then
+          echo "ERROR: Cloud Monitoring alert policy is not enabled (enabled=${enabled:-<unset>}): $policy" >&2
+          failed=1
+        fi
+      done
+      if [ "$failed" -ne 0 ]; then
+        echo "Aborting Cloud Deploy apply: fix missing or disabled alert policies first." >&2
+        exit 1
+      fi
+      echo "Verified $(printf '%s\n' "$policies" | wc -l) Cloud Monitoring alert policies exist and are enabled."
+    fi
+
 # Apply Cloud Deploy configuration
 - name: 'gcr.io/cloud-builders/gcloud'
   entrypoint: /bin/bash

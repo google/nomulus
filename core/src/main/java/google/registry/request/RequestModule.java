@@ -168,6 +168,16 @@ public final class RequestModule {
     }
   }
 
+  /**
+   * Decodes the raw HTTP request payload bytes as a string using the request character encoding (or
+   * UTF-8 if unspecified).
+   *
+   * <p>Intentionally unscoped (do not add {@link RequestScope} or {@link jakarta.inject.Singleton})
+   * because {@code RequestModule} is also installed in {@code @Singleton} test components such as
+   * {@code DnsTestComponent}. Because {@link #providePayloadAsBytes} consumes the underlying
+   * one-shot {@link jakarta.servlet.ServletInputStream}, each action must inject at most one
+   * payload-reading binding.
+   */
   @Provides
   @Payload
   public static String providePayloadAsString(
@@ -182,6 +192,21 @@ public final class RequestModule {
     return new String(payloadBytes, charset);
   }
 
+  /**
+   * Reads the HTTP request body from {@link HttpServletRequest#getInputStream()} up to {@link
+   * #MAX_PAYLOAD_BYTES}.
+   *
+   * <p>Intentionally unscoped (do not add {@link RequestScope} or {@link jakarta.inject.Singleton})
+   * because {@code RequestModule} is also installed in {@code @Singleton} test components such as
+   * {@code DnsTestComponent}.
+   *
+   * <p><b>Single-read invariant:</b> Jetty's {@link jakarta.servlet.ServletInputStream} is one-shot
+   * and drains on the first read, returning empty bytes on subsequent reads. Never inject more than
+   * one binding that depends on {@link Payload} or {@link OptionalJsonPayload} (for example, both
+   * {@code @OptionalJsonPayload Optional<JsonElement>} and a {@link Parameter} provider backed by
+   * {@code @OptionalJsonPayload}) in the same action; inject {@code @OptionalJsonPayload} once and
+   * deserialize inside the action via {@link Gson}.
+   */
   @Provides
   @Payload
   public static byte[] providePayloadAsBytes(HttpServletRequest req) {
@@ -266,6 +291,15 @@ public final class RequestModule {
     return Integer.parseInt(extractRequiredHeader(req, CLOUD_TASKS_RETRY_HEADER));
   }
 
+  /**
+   * Parses the HTTP request body as an optional {@link JsonElement}.
+   *
+   * <p>Intentionally unscoped (see {@link #providePayloadAsBytes}) because {@code RequestModule} is
+   * also installed in {@code @Singleton} test components such as {@code DnsTestComponent}. Do not
+   * inject both {@code @OptionalJsonPayload} and a {@link Parameter} entity derived from
+   * {@code @OptionalJsonPayload} in the same action; the first read drains {@link
+   * jakarta.servlet.ServletInputStream} and leaves the second binding {@link Optional#empty()}.
+   */
   @Provides
   @OptionalJsonPayload
   public static Optional<JsonElement> provideJsonBody(@Payload String payloadString, Gson gson) {
