@@ -97,6 +97,7 @@ This document captures the mandates, architectural patterns, and project convent
 ## Source Control and Pull Requests
 - **Public Repository:** Never commit internal-only links, hostnames, file paths, or shortlinks. Bug-tracker references such as `b/123` are fine.
 - **One Commit Per PR:** Create a commit for the branch's work, then amend follow-up changes into it (`git commit --amend --no-edit`) so the PR stays a single, clean commit.
+- **Sync & Rebase onto `upstream/master`:** Whenever creating a PR or amending/pushing changes (including in-flight code review fixes), fetch the latest `upstream/master` (`git fetch upstream master`) and run `git rebase upstream/master` before testing and pushing. Keeping branches rebased onto `master` prevents merge conflicts and merge-queue failures, which outweighs minor review-diff turnover. Do not spontaneously rebase untouched, already-approved PRs unless GitHub blocks merging.
 - **Commit Message Style:** Subject at most 50 characters, capitalized, no trailing punctuation. The body must summarize the "what" and "why" of the entire diff, including operational justification and CLI usage examples where relevant.
 - **Completion Verification:** After every commit or amend, run `git status` and confirm `nothing to commit, working tree clean`. If changes remain, stage and amend, then re-check. Only then may you declare the task complete.
 - **Diff Review:** Review `git diff HEAD^` before finalizing. Revert formatting-only changes in files without functional updates.
