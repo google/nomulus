@@ -15,6 +15,7 @@
 package google.registry.persistence.transaction;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
@@ -158,6 +159,13 @@ public class DelegatingReplicaJpaTransactionManager implements JpaTransactionMan
   @Override
   public Instant getTxTime() {
     return getReplica().getTxTime();
+  }
+
+  @Override
+  public void afterCommit(Runnable callback) {
+    checkArgumentNotNull(callback, "callback must be specified");
+    assertInTransaction();
+    getReplica().afterCommit(callback);
   }
 
   @Override

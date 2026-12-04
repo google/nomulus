@@ -32,6 +32,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.collect.ObjectArrays;
+import google.registry.cache.SimplifiedJedisClient;
 import google.registry.flows.EppTestComponent.FakesAndMocksModule;
 import google.registry.flows.picker.FlowPicker;
 import google.registry.model.billing.BillingBase;
@@ -56,6 +57,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
@@ -86,6 +88,7 @@ public abstract class FlowTestCase<F extends Flow> {
   protected TransportCredentials credentials = new PasswordOnlyTransportCredentials();
   protected EppRequestSource eppRequestSource = EppRequestSource.UNIT_TEST;
   protected CloudTasksHelper cloudTasksHelper;
+  protected Optional<SimplifiedJedisClient> jedisClient = Optional.empty();
 
   private EppMetric.Builder eppMetricBuilder;
 
@@ -219,7 +222,7 @@ public abstract class FlowTestCase<F extends Flow> {
     assertThat(FlowPicker.getFlowClass(eppLoader.getEpp()))
         .isEqualTo(new TypeInstantiator<F>(getClass()){}.getExactType());
 
-    FakesAndMocksModule fakesAndMocksModule = FakesAndMocksModule.create(clock);
+    FakesAndMocksModule fakesAndMocksModule = FakesAndMocksModule.create(clock, jedisClient);
     cloudTasksHelper = fakesAndMocksModule.getCloudTasksHelper();
     // Run the flow.
     return DaggerEppTestComponent.builder()

@@ -62,6 +62,8 @@ import java.io.Serializable;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import org.hibernate.SessionFactory;
@@ -1080,6 +1082,98 @@ class JpaTransactionManagerImplTest {
 
     verify(spyJpaTm, times(6)).exists(theEntity);
     verify(spyJpaTm, times(6)).delete(theEntityKey);
+  }
+
+  @Test
+  void afterCommit_runsAfterCommitAndOutsideTransaction() {
+    ImmutableList.Builder<String> events = new ImmutableList.Builder<>();
+    String result =
+        tm().transact(
+                () -> {
+                  insertPerson(42);
+                  tm().afterCommit(
+                          () -> {
+                            assertThat(tm().inTransaction()).isFalse();
+                            assertPersonExist(42);
+                            events.add("first");
+                          });
+                  tm().afterCommit(() -> events.add("second"));
+                  events.add("in-tx");
+                  return "committed";
+                });
+    assertThat(result).isEqualTo("committed");
+    assertThat(events.build()).containsExactly("in-tx", "first", "second").inOrder();
+  }
+
+  @Test
+  void afterCommit_outsideTransaction_throwsIllegalStateException() {
+    assertThrows(IllegalStateException.class, () -> tm().afterCommit(() -> {}));
+  }
+
+  @Test
+  void afterCommit_nullCallback_outsideTransaction_throwsIllegalArgumentException() {
+    assertThrows(IllegalArgumentException.class, () -> tm().afterCommit(null));
+  }
+
+  @Test
+  void afterCommit_nullCallback_insideTransaction_throwsIllegalArgumentException() {
+    assertThrows(IllegalArgumentException.class, () -> tm().transact(() -> tm().afterCommit(null)));
+  }
+
+  @Test
+  void afterCommit_notRunOnRollback() {
+    AtomicBoolean ran = new AtomicBoolean(false);
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            tm().transact(
+                    () -> {
+                      insertPerson(42);
+                      tm().afterCommit(() -> ran.set(true));
+                      throw new RuntimeException("abort");
+                    }));
+    assertThat(ran.get()).isFalse();
+    assertPersonEmpty();
+  }
+
+  @Test
+  void afterCommit_runsOnlyOnceForWinningRetryAttempt() {
+    AtomicInteger attempts = new AtomicInteger(0);
+    ImmutableList.Builder<Integer> committedAttempts = new ImmutableList.Builder<>();
+    tm().transact(
+            () -> {
+              int attempt = attempts.incrementAndGet();
+              tm().afterCommit(() -> committedAttempts.add(attempt));
+              if (attempt < 3) {
+                throw new OptimisticLockException("transient conflict");
+              }
+              insertPerson(99);
+            });
+    assertThat(attempts.get()).isEqualTo(3);
+    assertThat(committedAttempts.build()).containsExactly(3);
+    assertPersonExist(99);
+  }
+
+  @Test
+  void afterCommit_callbackRuntimeException_swallowedAndOtherCallbacksRun() {
+    AtomicBoolean secondRan = new AtomicBoolean(false);
+    String result =
+        tm().transact(
+                () -> {
+                  insertPerson(77);
+                  tm().afterCommit(
+                          () -> {
+                            throw new RuntimeException("cache unavailable");
+                          });
+                  tm().afterCommit(() -> secondRan.set(true));
+                  return "ok";
+                });
+    assertThat(result).isEqualTo("ok");
+    assertThat(secondRan.get()).isTrue();
+    assertPersonExist(77);
+    assertAboutLogs()
+        .that(logHandler)
+        .hasLogAtLevelWithMessage(Level.WARNING, "Post-commit callback failed.");
   }
 
   private static void insertPerson(int age) {

@@ -24,6 +24,8 @@ import static google.registry.util.DateTimeUtils.minusDays;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.GracePeriod;
+import google.registry.model.domain.rgp.GracePeriodStatus;
 import google.registry.model.host.Host;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
@@ -38,7 +40,8 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 /** Unit tests for {@link ForeignKeyUtils}. */
 class ForeignKeyUtilsTest {
 
-  private final FakeClock fakeClock = new FakeClock(Instant.parse("2024-03-27T10:15:30.105Z"));
+  private static final Instant START_TIME = Instant.parse("2024-03-27T10:15:30.105Z");
+  private final FakeClock fakeClock = new FakeClock(START_TIME);
 
   @RegisterExtension
   public final JpaIntegrationTestExtension jpaIntegrationTestExtension =
@@ -156,5 +159,65 @@ class ForeignKeyUtilsTest {
                 ImmutableList.of("ns1.example.com", "ns2.example.com", "ns3.example.com"),
                 fakeClock.now()))
         .containsExactlyEntriesIn(ImmutableMap.of("ns1.example.com", host1));
+  }
+
+  @Test
+  void testSuccess_loadResourceByCacheIncludingDeleted_includesDeletedDomain() {
+    Domain activeDomain = persistActiveDomain("active.com");
+    Domain deletedDomain =
+        persistResource(
+            persistActiveDomain("deleted.com")
+                .asBuilder()
+                .setDeletionTime(minusDays(START_TIME, 1))
+                .build());
+    assertThat(ForeignKeyUtils.loadResourceByCache(Domain.class, "active.com", START_TIME))
+        .hasValue(activeDomain);
+    assertThat(ForeignKeyUtils.loadResourceByCache(Domain.class, "deleted.com", START_TIME))
+        .isEmpty();
+    assertThat(
+            ForeignKeyUtils.loadResourceByCacheIncludingDeleted(
+                Domain.class, "active.com", START_TIME))
+        .hasValue(activeDomain);
+    assertThat(
+            ForeignKeyUtils.loadResourceByCacheIncludingDeleted(
+                Domain.class, "deleted.com", START_TIME))
+        .hasValue(deletedDomain);
+    assertThat(
+            ForeignKeyUtils.loadResourceByCacheIncludingDeleted(
+                Domain.class, "nonexistent.com", START_TIME))
+        .isEmpty();
+  }
+
+  @Test
+  void testSuccess_loadResourceByCacheIncludingDeleted_exactDeletionBoundaryAndProjection() {
+    Domain baseDomain = persistActiveDomain("boundary.com");
+    Domain domain =
+        persistResource(
+            baseDomain
+                .asBuilder()
+                .setDeletionTime(START_TIME)
+                .addGracePeriod(
+                    GracePeriod.createWithoutBillingEvent(
+                        GracePeriodStatus.ADD,
+                        baseDomain.getRepoId(),
+                        START_TIME.plus(Duration.ofDays(2)),
+                        "TheRegistrar"))
+                .build());
+    // At exact deletionTime == now: active load omits it, includeDeleted returns it with ADD grace.
+    assertThat(ForeignKeyUtils.loadResourceByCache(Domain.class, "boundary.com", START_TIME))
+        .isEmpty();
+    Domain atDeletion =
+        ForeignKeyUtils.loadResourceByCacheIncludingDeleted(
+                Domain.class, "boundary.com", START_TIME)
+            .orElseThrow();
+    assertThat(atDeletion.getRepoId()).isEqualTo(domain.getRepoId());
+    assertThat(atDeletion.getGracePeriods()).hasSize(1);
+
+    // After grace period expires: cloneProjectedAtTime strips the expired grace period.
+    Domain afterGraceExpiry =
+        ForeignKeyUtils.loadResourceByCacheIncludingDeleted(
+                Domain.class, "boundary.com", START_TIME.plus(Duration.ofDays(3)))
+            .orElseThrow();
+    assertThat(afterGraceExpiry.getGracePeriods()).isEmpty();
   }
 }

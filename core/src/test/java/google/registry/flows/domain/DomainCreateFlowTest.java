@@ -52,6 +52,7 @@ import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.newHost;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
+import static google.registry.testing.DatabaseHelper.persistDeletedDomain;
 import static google.registry.testing.DatabaseHelper.persistReservedList;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DomainSubject.assertAboutDomains;
@@ -67,6 +68,13 @@ import static google.registry.util.DateTimeUtils.plusYears;
 import static org.joda.money.CurrencyUnit.JPY;
 import static org.joda.money.CurrencyUnit.USD;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -74,6 +82,9 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Ordering;
+import google.registry.cache.CacheMetrics;
+import google.registry.cache.MultilayerDomainCache;
+import google.registry.cache.SimplifiedJedisClient;
 import google.registry.config.RegistryConfig;
 import google.registry.config.RegistryConfigSettings;
 import google.registry.flows.EppException;
@@ -191,6 +202,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
@@ -3233,7 +3245,7 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
     doSuccessfulTest();
   }
 
-  private void setXapForTld(String tldStr, Instant deletionTime) throws Exception {
+  private Domain setXapForTld(String tldStr, Instant deletionTime) throws Exception {
     persistResource(
         Registrar.loadByRegistrarId("TheRegistrar")
             .get()
@@ -3246,7 +3258,7 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
             .setExpiryAccessPeriodTransitions(
                 ImmutableSortedMap.of(START_INSTANT, Tld.ExpiryAccessPeriodMode.ENABLED))
             .build());
-    persistResource(
+    return persistResource(
         new Domain.Builder()
             .setDomainName(getUniqueIdFromCommand())
             .setDeletionTime(deletionTime)
@@ -4747,5 +4759,329 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
                     .build())
             .build());
     return allocationToken;
+  }
+
+  private void setEppInputForXapCreate() {
+    setEppInput(
+        "domain_create_eap_fee.xml",
+        new ImmutableMap.Builder<String, String>()
+            .putAll(FEE_STD_1_0_MAP)
+            .put("DESCRIPTION_1", "create")
+            .put("DESCRIPTION_2", "Expiry Access Period")
+            .build());
+  }
+
+  @FunctionalInterface
+  private interface ThrowingTestAction {
+    void run() throws Exception;
+  }
+
+  private void runWithXapConfig(
+      Optional<SimplifiedJedisClient> jedisClient, ThrowingTestAction action) throws Exception {
+    RegistryConfigSettings settings = RegistryConfig.CONFIG_SETTINGS.get();
+    Map<String, BigDecimal> originalInitialFee =
+        settings.registryPolicy.domainExpiryAccessPeriod.initialFee;
+    Map<String, BigDecimal> originalFinalFee =
+        settings.registryPolicy.domainExpiryAccessPeriod.finalFee;
+    settings.registryPolicy.domainExpiryAccessPeriod.initialFee =
+        ImmutableMap.of("USD", new BigDecimal("100.00"));
+    settings.registryPolicy.domainExpiryAccessPeriod.finalFee =
+        ImmutableMap.of("USD", new BigDecimal("100.00"));
+    this.jedisClient = jedisClient;
+    try {
+      action.run();
+    } finally {
+      resetXapTestState(settings, originalInitialFee, originalFinalFee);
+    }
+  }
+
+  private void resetXapTestState(
+      RegistryConfigSettings settings,
+      Map<String, BigDecimal> originalInitialFee,
+      Map<String, BigDecimal> originalFinalFee) {
+    settings.registryPolicy.domainExpiryAccessPeriod.initialFee = originalInitialFee;
+    settings.registryPolicy.domainExpiryAccessPeriod.finalFee = originalFinalFee;
+    this.jedisClient = Optional.empty();
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_updatesValkeyCacheAfterCommit() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    AtomicReference<SimplifiedJedisClient.JedisResource<Domain>> writtenResource =
+        new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              assertThat(tm().inTransaction()).isFalse();
+              writtenResource.set(invocation.getArgument(0));
+              return null;
+            })
+        .when(mockJedisClient)
+        .set(any());
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          setXapForTld("tld", deletionTime);
+
+          setEppInputForXapCreate();
+          Instant expectedCreateTime = Instant.parse("1999-04-03T22:00:00.0Z");
+          clock.setTo(expectedCreateTime);
+          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+
+          Domain domain = reloadResourceByForeignKey();
+          assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
+          assertThat(writtenResource.get())
+              .isEqualTo(
+                  new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+          assertThat(writtenResource.get().value().getCreationTime()).isEqualTo(expectedCreateTime);
+          assertThat(writtenResource.get().value().getUpdateTimestamp().getTimestamp())
+              .isEqualTo(expectedCreateTime);
+        });
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_atExactDeletionTimeBoundary_succeedsAndUpdatesValkey()
+      throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant exactDeletionTime = Instant.parse("1999-04-03T22:00:00.0Z");
+          setXapForTld("tld", exactDeletionTime);
+
+          setEppInputForXapCreate();
+          clock.setTo(exactDeletionTime);
+          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+
+          Domain domain = reloadResourceByForeignKey();
+          assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
+          verify(mockJedisClient)
+              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+        });
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_dryRun_doesNotContactValkey() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          setXapForTld("tld", deletionTime);
+
+          setEppInputForXapCreate();
+          clock.advanceOneMilli();
+          runFlow(CommitMode.DRY_RUN, UserPrivileges.NORMAL);
+
+          verifyNoInteractions(mockJedisClient);
+        });
+  }
+
+  @Test
+  void testFailure_reRegisterXapDomain_rolledBackCreate_doesNotContactValkey() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          setXapForTld("tld", deletionTime);
+
+          // Standard create input without XAP fee acknowledgement fails and rolls back.
+          clock.advanceOneMilli();
+          assertThrows(FeesRequiredDuringExpiryAccessPeriodException.class, this::runFlow);
+
+          verifyNoInteractions(mockJedisClient);
+        });
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_singleWarmCacheImmediatelyReflectsActiveDomain()
+      throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          Domain softDeletedDomain = setXapForTld("tld", deletionTime);
+          setEppInputForXapCreate();
+
+          AtomicReference<Domain> valkeyValue = new AtomicReference<>(softDeletedDomain);
+          when(mockJedisClient.get(Domain.class, "example.tld"))
+              .thenAnswer(invocation -> Optional.ofNullable(valkeyValue.get()));
+          doAnswer(
+                  invocation -> {
+                    assertThat(tm().inTransaction()).isFalse();
+                    SimplifiedJedisClient.JedisResource<Domain> resource =
+                        invocation.getArgument(0);
+                    valkeyValue.set(resource.value());
+                    return null;
+                  })
+              .when(mockJedisClient)
+              .set(any());
+
+          // Single warm MultilayerDomainCache instance (as in a live pubapi pod)
+          MultilayerDomainCache warmCache =
+              new MultilayerDomainCache(
+                  mockJedisClient, clock, mock(CacheMetrics.class), Duration.ofDays(10));
+          Optional<Domain> domainBefore = warmCache.loadByDomainNameIncludingDeleted("example.tld");
+          assertThat(domainBefore).isPresent();
+          assertThat(domainBefore.get().getDeletionTime()).isEqualTo(deletionTime);
+
+          // Re-register via DomainCreateFlow
+          clock.advanceOneMilli();
+          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+
+          Domain persistedDomain = reloadResourceByForeignKey();
+          verify(mockJedisClient)
+              .set(
+                  new SimplifiedJedisClient.JedisResource<>(
+                      "example.tld", persistedDomain, END_INSTANT));
+
+          // Same warm cache instance immediately sees the newly committed active domain
+          Optional<Domain> domainAfter = warmCache.loadByDomainNameIncludingDeleted("example.tld");
+          assertThat(domainAfter).hasValue(persistedDomain);
+          assertThat(warmCache.loadByDomainName("example.tld")).hasValue(persistedDomain);
+        });
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_noJedisClient_succeeds() throws Exception {
+    runWithXapConfig(
+        Optional.empty(),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          setXapForTld("tld", deletionTime);
+
+          setEppInputForXapCreate();
+          clock.advanceOneMilli();
+          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+
+          Domain domain = reloadResourceByForeignKey();
+          assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
+        });
+  }
+
+  @Test
+  void testSuccess_freshDomainCreate_doesNotContactValkey() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    this.jedisClient = Optional.of(mockJedisClient);
+    persistHosts();
+    doSuccessfulTest();
+    verifyNoInteractions(mockJedisClient);
+  }
+
+  @Test
+  void testSuccess_reRegisterRecentlyDeletedDomain_testTld_doesNotContactValkey() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    this.jedisClient = Optional.of(mockJedisClient);
+    persistResource(Tld.get("tld").asBuilder().setTldType(TldType.TEST).build());
+    persistHosts();
+    Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+    persistResource(
+        persistDeletedDomain("example.tld", deletionTime)
+            .asBuilder()
+            .setCreationTimeForTest(deletionTime.minus(Duration.ofDays(365)))
+            .build());
+    clock.advanceOneMilli();
+    doSuccessfulTest();
+    verifyNoInteractions(mockJedisClient);
+  }
+
+  @Test
+  void testSuccess_reRegisterNonAgpDeletedDomain_xapDisabledRealTld_updatesValkeyCache()
+      throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    this.jedisClient = Optional.of(mockJedisClient);
+    persistResource(
+        Tld.get("tld")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, Tld.ExpiryAccessPeriodMode.DISABLED))
+            .build());
+    persistHosts();
+    Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+    persistResource(
+        persistDeletedDomain("example.tld", deletionTime)
+            .asBuilder()
+            .setCreationTimeForTest(deletionTime.minus(Duration.ofDays(365)))
+            .build());
+    clock.advanceOneMilli();
+    doSuccessfulTest();
+    Domain domain = reloadResourceByForeignKey();
+    verify(mockJedisClient)
+        .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+  }
+
+  @Test
+  void testSuccess_reRegisterAgpDeletedDomain_xapEnabledRealTld_updatesValkeyCache()
+      throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistResource(
+              Tld.get("tld")
+                  .asBuilder()
+                  .setExpiryAccessPeriodTransitions(
+                      ImmutableSortedMap.of(START_INSTANT, Tld.ExpiryAccessPeriodMode.ENABLED))
+                  .build());
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          persistResource(
+              persistDeletedDomain("example.tld", deletionTime)
+                  .asBuilder()
+                  .setCreationTimeForTest(deletionTime.minus(Duration.ofDays(1)))
+                  .build());
+          clock.advanceOneMilli();
+          doSuccessfulTest();
+          Domain domain = reloadResourceByForeignKey();
+          verify(mockJedisClient)
+              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+        });
+  }
+
+  @Test
+  void testSuccess_reRegisterExpiredDeletedDomain_pastXapWindow_doesNotContactValkey()
+      throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    this.jedisClient = Optional.of(mockJedisClient);
+    persistHosts();
+    Instant deletionTime = Instant.parse("1999-03-23T22:00:00.0Z");
+    persistResource(
+        persistDeletedDomain("example.tld", deletionTime)
+            .asBuilder()
+            .setCreationTimeForTest(deletionTime.minus(Duration.ofDays(365)))
+            .build());
+    clock.advanceOneMilli();
+    doSuccessfulTest();
+    verifyNoInteractions(mockJedisClient);
+  }
+
+  @Test
+  void testSuccess_reRegisterXapDomain_valkeyFailureDoesNotAbortFlow() throws Exception {
+    SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
+    doThrow(new RuntimeException("Valkey unavailable")).when(mockJedisClient).set(any());
+    runWithXapConfig(
+        Optional.of(mockJedisClient),
+        () -> {
+          persistHosts();
+          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+          setXapForTld("tld", deletionTime);
+
+          setEppInputForXapCreate();
+          clock.advanceOneMilli();
+          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+
+          Domain domain = reloadResourceByForeignKey();
+          assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
+          verify(mockJedisClient)
+              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+        });
   }
 }

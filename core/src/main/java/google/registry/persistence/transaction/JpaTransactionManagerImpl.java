@@ -273,6 +273,8 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
       txnInfo.entityManager.unwrap(Session.class).setDefaultReadOnly(true);
     }
     EntityTransaction txn = txnInfo.entityManager.getTransaction();
+    T result;
+    ImmutableList<Runnable> callbacks;
     try {
       txn.begin();
       txnInfo.start(clock, readOnly ? ReplicaDbIdService::allocateId : this::fetchIdFromSequence);
@@ -289,9 +291,9 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
             "Overriding transaction isolation level from %s to %s",
             getDefaultTransactionIsolationLevel(), isolationLevel);
       }
-      T result = work.call();
+      result = work.call();
       txn.commit();
-      return result;
+      callbacks = txnInfo.afterCommitCallbacks.build();
     } catch (Throwable e) {
       // Catch a Throwable here so even Errors would lead to a rollback.
       try {
@@ -306,6 +308,14 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
     } finally {
       txnInfo.clear();
     }
+    for (Runnable callback : callbacks) {
+      try {
+        callback.run();
+      } catch (RuntimeException e) {
+        logger.atWarning().withCause(e).log("Post-commit callback failed.");
+      }
+    }
+    return result;
   }
 
   @Override
@@ -357,6 +367,13 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
       throw new PersistenceException("In a transaction but transactionTime is null");
     }
     return txnInfo.transactionTime;
+  }
+
+  @Override
+  public void afterCommit(Runnable callback) {
+    checkArgumentNotNull(callback, "callback must be specified");
+    assertInTransaction();
+    transactionInfo.get().afterCommitCallbacks.add(callback);
   }
 
   /**
@@ -918,6 +935,9 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
     // them to not be saved to the database -- so we throw an exception instead.
     Set<Object> objectsToSave = Collections.newSetFromMap(new IdentityHashMap<>());
 
+    // Callbacks registered for the current transaction attempt, executed only after commit.
+    ImmutableList.Builder<Runnable> afterCommitCallbacks = new ImmutableList.Builder<>();
+
     @Override
     public Boolean isTransient(Object entity) {
       // "null" indicates "we don't know if this is transient"
@@ -938,6 +958,7 @@ public class JpaTransactionManagerImpl implements JpaTransactionManager {
       transactionTime = null;
       transientEntityToMerge = null;
       objectsToSave = Collections.newSetFromMap(new IdentityHashMap<>());
+      afterCommitCallbacks = new ImmutableList.Builder<>();
       if (entityManager != null) {
         // Close this EntityManager just let the connection pool be able to reuse it, it doesn't
         // close the underlying database connection.

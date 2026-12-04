@@ -27,6 +27,7 @@ import static org.mockito.Mockito.verify;
 import com.google.common.collect.ImmutableList;
 import com.google.common.testing.TestLogHandler;
 import google.registry.rdap.RdapDomainAction.DomainBlockedByBsaException;
+import google.registry.rdap.RdapDomainAction.DomainInExpiryAccessPeriodException;
 import google.registry.rdap.RdapMetrics.EndpointType;
 import google.registry.rdap.RdapMetrics.SearchType;
 import google.registry.rdap.RdapMetrics.WildcardType;
@@ -86,6 +87,8 @@ class RdapActionBaseTest extends RdapActionBaseTestCase<RdapActionBaseTest.RdapT
             throw new ServiceUnavailableException("service unavailable");
         case "DomainBlockedByBsaException" ->
             throw new DomainBlockedByBsaException("blocked.thing blocked by BSA");
+        case "DomainInExpiryAccessPeriodException" ->
+            throw new DomainInExpiryAccessPeriodException("xap.thing in Expiry Access Period");
         case "RuntimeException" -> throw new RuntimeException();
         case "advanceClock" -> {
           ((FakeClock) clock).advanceBy(Duration.ofMillis(50));
@@ -250,6 +253,16 @@ class RdapActionBaseTest extends RdapActionBaseTestCase<RdapActionBaseTest.RdapT
     assertThat(response.getStatus()).isEqualTo(404);
     assertNoInfoOrHigherLogs();
     assertLogAtLevel(Level.FINE, "Domain blocked by BSA", DomainBlockedByBsaException.class);
+  }
+
+  @Test
+  void testLogging_domainInExpiryAccessPeriod_logsAtFineOnly() {
+    generateActualJson("DomainInExpiryAccessPeriodException");
+
+    assertThat(response.getStatus()).isEqualTo(404);
+    assertNoInfoOrHigherLogs();
+    assertLogAtLevel(
+        Level.FINE, "Domain in Expiry Access Period", DomainInExpiryAccessPeriodException.class);
   }
 
   @Test
