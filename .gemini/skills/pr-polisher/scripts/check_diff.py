@@ -71,7 +71,7 @@ INTERNAL_LEAK_PATTERNS = (
     (re.compile(r'(?:\bhttps?://|(?<![\w./-]))go/[A-Za-z0-9_-]'), "internal go/ shortlink"),
 )
 
-# Warn when the local upstream/master tip is older than this many hours.
+# Warn when both the last git fetch and upstream/master tip are older than this.
 UPSTREAM_MAX_AGE_HOURS = 24
 
 def log_error(msg):
@@ -212,20 +212,65 @@ def check_license_headers():
     if files_checked == 0:
          log_success("No new files requiring license headers added.")
 
+def latest_fetch_head_mtime():
+    candidates = []
+    for cmd in (
+        "git rev-parse --git-path FETCH_HEAD",
+        "git rev-parse --git-common-dir",
+    ):
+        try:
+            path = run_cmd(cmd)
+        except subprocess.CalledProcessError:
+            continue
+        if cmd.endswith("--git-common-dir"):
+            path = os.path.join(path, "FETCH_HEAD")
+        candidates.append(path)
+    mtimes = []
+    for path in candidates:
+        try:
+            mtimes.append(os.path.getmtime(path))
+        except OSError:
+            continue
+    return max(mtimes) if mtimes else None
+
 def check_upstream_freshness():
     print("\n--- Checking upstream/master Freshness ---")
     upstream_ref = "refs/remotes/upstream/master"
     if not ref_exists(upstream_ref):
         log_success("No upstream remote configured; skipping freshness check.")
         return
+    behind_count = int(run_cmd(f"git rev-list --count HEAD..{upstream_ref}"))
+    if behind_count > 0:
+        log_error(
+            f"Branch is {behind_count} commit(s) behind upstream/master. Run"
+            " 'git fetch upstream master && git rebase upstream/master' before"
+            " finalizing or pushing (including in-flight PR reviews)."
+        )
     commit_time = int(run_cmd(f"git log -1 --format=%ct {upstream_ref}"))
-    age_hours = (time.time() - commit_time) / 3600
-    if age_hours > UPSTREAM_MAX_AGE_HOURS:
+    commit_age_hours = (time.time() - commit_time) / 3600
+    fetch_mtime = latest_fetch_head_mtime()
+    warned = False
+    if fetch_mtime is not None:
+        fetch_age_hours = (time.time() - fetch_mtime) / 3600
+        if (
+            fetch_age_hours > UPSTREAM_MAX_AGE_HOURS
+            and commit_age_hours > UPSTREAM_MAX_AGE_HOURS
+        ):
+            warned = True
+            log_warning(
+                f"Last git fetch was {fetch_age_hours:.0f}h ago"
+                f" (upstream/master tip is {commit_age_hours:.0f}h old)."
+                " Run 'git fetch upstream master' and rebase if upstream"
+                " advanced."
+            )
+    elif commit_age_hours > UPSTREAM_MAX_AGE_HOURS:
+        warned = True
         log_warning(
-            f"Local upstream/master tip is {age_hours:.0f}h old. Run 'git fetch upstream master'"
-            " and rebase so the diff is not computed against a stale base.")
-    else:
-        log_success("Local upstream/master is fresh.")
+            f"Local upstream/master tip is {commit_age_hours:.0f}h old."
+            " Run 'git fetch upstream master' and rebase if upstream advanced."
+        )
+    if behind_count == 0 and not warned:
+        log_success("Branch is rebased onto up-to-date upstream/master.")
 
 def check_formatting():
     print("\n--- Checking Project Formatting ---")
