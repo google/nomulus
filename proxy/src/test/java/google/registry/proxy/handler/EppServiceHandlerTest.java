@@ -14,11 +14,22 @@
 
 package google.registry.proxy.handler;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.networking.handler.SslInitializerTestUtils.createSslServerInitializer;
+import static google.registry.networking.handler.SslInitializerTestUtils.createTrustManager;
+import static google.registry.networking.handler.SslInitializerTestUtils.getKeyPair;
+import static google.registry.networking.handler.SslInitializerTestUtils.signIntermediateCa;
+import static google.registry.networking.handler.SslInitializerTestUtils.signKeyPair;
+import static google.registry.networking.handler.SslInitializerTestUtils.signKeyPairWithSans;
+import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY;
+import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_HOSTNAMES_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_PROMISE_KEY;
 import static google.registry.proxy.TestUtils.assertHttpRequestEquivalent;
 import static google.registry.proxy.TestUtils.makeEppHttpResponse;
 import static google.registry.proxy.handler.ProxyProtocolHandler.REMOTE_ADDRESS_KEY;
+import static google.registry.util.X509Utils.MAX_HOSTNAMES_HEADER_BYTES;
+import static google.registry.util.X509Utils.formatHostnamesHeader;
 import static google.registry.util.X509Utils.getCertificateHash;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -28,27 +39,51 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableList;
 import com.google.common.io.BaseEncoding;
+import google.registry.networking.handler.SslServerInitializer;
 import google.registry.proxy.TestUtils;
 import google.registry.proxy.handler.HttpsRelayServiceHandler.NonOkHttpResponseException;
 import google.registry.proxy.metric.FrontendMetrics;
 import google.registry.testing.FakeClock;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.SelfSignedCaCertificate;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.DefaultChannelId;
+import io.netty.channel.DefaultEventLoopGroup;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalServerChannel;
 import io.netty.handler.codec.EncoderException;
+import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.cookie.Cookie;
 import io.netty.handler.codec.http.cookie.DefaultCookie;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.ssl.SslProvider;
 import io.netty.util.concurrent.Promise;
 import java.io.IOException;
+import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
+import javax.net.ssl.X509TrustManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -437,5 +472,295 @@ class EppServiceHandlerTest {
     assertThat(relayedRequest.headers().contains(ProxyHttpHeaders.REGISTRAR_ID)).isFalse();
     assertThat((Object) channel.readInbound()).isNull();
     assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_forwardsCertificateChainValidatedAndHostnamesHeaders() throws Exception {
+    channel.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY).set(true);
+    channel
+        .attr(CLIENT_CERTIFICATE_HOSTNAMES_KEY)
+        .set(ImmutableList.of("epp1.example.tld", "epp2.example.tld"));
+    setHandshakeSuccess();
+
+    FullHttpRequest helloRequest = channel.readInbound();
+    FullHttpRequest expectedHelloRequest = makeEppHttpRequest(HELLO);
+    expectedHelloRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+    expectedHelloRequest
+        .headers()
+        .set(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES, "epp1.example.tld,epp2.example.tld");
+    assertHttpRequestEquivalent(helloRequest, expectedHelloRequest);
+
+    String loginContent = "<epp><command><login/></command></epp>";
+    channel.writeInbound(Unpooled.wrappedBuffer(loginContent.getBytes(UTF_8)));
+    FullHttpRequest loginRequest = channel.readInbound();
+    FullHttpRequest expectedLoginRequest = makeEppHttpRequest(loginContent);
+    expectedLoginRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+    expectedLoginRequest
+        .headers()
+        .set(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES, "epp1.example.tld,epp2.example.tld");
+    assertHttpRequestEquivalent(loginRequest, expectedLoginRequest);
+
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_omitsCertificateHostnamesHeaderWhenEmpty() throws Exception {
+    channel.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY).set(true);
+    channel.attr(CLIENT_CERTIFICATE_HOSTNAMES_KEY).set(ImmutableList.of());
+    setHandshakeSuccess();
+
+    FullHttpRequest helloRequest = channel.readInbound();
+    FullHttpRequest expectedRequest = makeEppHttpRequest(HELLO);
+    expectedRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+
+    assertHttpRequestEquivalent(helloRequest, expectedRequest);
+    assertThat(helloRequest.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)).isFalse();
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_omitsCertificateHostnamesHeaderWhenHostnamesAttrUnset() throws Exception {
+    channel.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY).set(true);
+    setHandshakeSuccess();
+
+    FullHttpRequest helloRequest = channel.readInbound();
+    FullHttpRequest expectedRequest = makeEppHttpRequest(HELLO);
+    expectedRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+
+    assertHttpRequestEquivalent(helloRequest, expectedRequest);
+    assertThat(helloRequest.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)).isFalse();
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_forwardsChainValidatedFalseWhenChainNotValidated() throws Exception {
+    channel.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY).set(false);
+    channel.attr(CLIENT_CERTIFICATE_HOSTNAMES_KEY).set(ImmutableList.of("epp.untrusted.tld"));
+    setHandshakeSuccess();
+
+    FullHttpRequest helloRequest = channel.readInbound();
+    FullHttpRequest expectedHelloRequest = makeEppHttpRequest(HELLO);
+    assertHttpRequestEquivalent(helloRequest, expectedHelloRequest);
+    assertThat(helloRequest.headers().get(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED))
+        .isEqualTo("false");
+    assertThat(helloRequest.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)).isFalse();
+
+    String loginContent = "<epp><command><login/></command></epp>";
+    channel.writeInbound(Unpooled.wrappedBuffer(loginContent.getBytes(UTF_8)));
+    FullHttpRequest loginRequest = channel.readInbound();
+    FullHttpRequest expectedLoginRequest = makeEppHttpRequest(loginContent);
+    assertHttpRequestEquivalent(loginRequest, expectedLoginRequest);
+    assertThat(loginRequest.headers().get(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED))
+        .isEqualTo("false");
+    assertThat(loginRequest.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)).isFalse();
+
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_defaultsChainValidatedToFalseWhenAttributesUnset() throws Exception {
+    setHandshakeSuccess();
+
+    FullHttpRequest helloRequest = channel.readInbound();
+    assertHttpRequestEquivalent(helloRequest, makeEppHttpRequest(HELLO));
+    assertThat(helloRequest.headers().get(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED))
+        .isEqualTo("false");
+    assertThat(helloRequest.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)).isFalse();
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_truncatesOversizedCertificateHostnamesHeader() throws Exception {
+    ImmutableList<String> oversizedHostnames =
+        IntStream.range(0, 200)
+            .mapToObj(i -> String.format("epp-host-%03d.registrar.example.tld", i))
+            .collect(toImmutableList());
+    channel.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY).set(true);
+    channel.attr(CLIENT_CERTIFICATE_HOSTNAMES_KEY).set(oversizedHostnames);
+    setHandshakeSuccess();
+
+    String expectedHeader =
+        formatHostnamesHeader(oversizedHostnames, getCertificateHash(clientCertificate))
+            .orElseThrow();
+    assertThat(expectedHeader.length()).isAtMost(MAX_HOSTNAMES_HEADER_BYTES);
+    assertThat(expectedHeader.length()).isLessThan(String.join(",", oversizedHostnames).length());
+    FullHttpRequest helloRequest = channel.readInbound();
+    FullHttpRequest expectedHelloRequest = makeEppHttpRequest(HELLO);
+    expectedHelloRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+    expectedHelloRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES, expectedHeader);
+    assertHttpRequestEquivalent(helloRequest, expectedHelloRequest);
+
+    String loginContent = "<epp><command><login/></command></epp>";
+    channel.writeInbound(Unpooled.wrappedBuffer(loginContent.getBytes(UTF_8)));
+    FullHttpRequest loginRequest = channel.readInbound();
+    FullHttpRequest expectedLoginRequest = makeEppHttpRequest(loginContent);
+    expectedLoginRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED, "true");
+    expectedLoginRequest.headers().set(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES, expectedHeader);
+    assertHttpRequestEquivalent(loginRequest, expectedLoginRequest);
+    assertThat((Object) channel.readInbound()).isNull();
+    assertThat(channel.isActive()).isTrue();
+  }
+
+  @Test
+  void testSuccess_integratedPipelineWithSslServerInitializer() throws Exception {
+    Instant validFrom = Instant.EPOCH;
+    Instant validTo = Instant.parse("2100-01-01T00:00:00Z");
+    SelfSignedCaCertificate serverSsc =
+        SelfSignedCaCertificate.create("www.example.tld", validFrom, validTo);
+    SelfSignedCaCertificate rootCa =
+        SelfSignedCaCertificate.create("root-ca.tld", validFrom, validTo);
+    SelfSignedCaCertificate untrustedCa =
+        SelfSignedCaCertificate.create("untrusted-ca.tld", validFrom, validTo);
+    KeyPair intermediateKeyPair = getKeyPair();
+    X509Certificate intermediateCa =
+        signIntermediateCa(rootCa, intermediateKeyPair, "intermediate-ca.tld", validFrom, validTo);
+    KeyPair clientKeyPair = getKeyPair();
+    X509Certificate trustedLeaf =
+        signKeyPair(
+            intermediateKeyPair.getPrivate(),
+            intermediateCa,
+            clientKeyPair,
+            "Ignored.CN.TLD",
+            validFrom,
+            validTo,
+            "EPP1.Example.TLD",
+            "epp2.example.tld",
+            "*.wild.example");
+    X509Certificate untrustedLeaf =
+        signKeyPairWithSans(untrustedCa, clientKeyPair, "ignored.cn.tld", "epp.untrusted.tld");
+
+    X509TrustManager trustManager = createTrustManager(rootCa.cert());
+    SslServerInitializer<LocalChannel> sslServerInitializer =
+        createSslServerInitializer(
+            true,
+            true,
+            SslProvider.JDK,
+            serverSsc.key(),
+            ImmutableList.of(serverSsc.cert()),
+            trustManager);
+
+    record CapturedRequest(HttpHeaders headers, String body) {}
+    BlockingQueue<CapturedRequest> capturedRequests = new LinkedBlockingQueue<>();
+    LocalAddress localAddress = new LocalAddress("INTEGRATED_SSL_EPP_PIPELINE");
+    EventLoopGroup eventLoopGroup = new DefaultEventLoopGroup(2);
+    Channel serverChannel = null;
+    Channel trustedClient = null;
+    Channel untrustedClient = null;
+    try {
+      serverChannel =
+          new ServerBootstrap()
+              .group(eventLoopGroup)
+              .channel(LocalServerChannel.class)
+              .childHandler(
+                  new ChannelInitializer<LocalChannel>() {
+                    @Override
+                    protected void initChannel(LocalChannel ch) {
+                      ch.attr(REMOTE_ADDRESS_KEY).set(CLIENT_ADDRESS);
+                      ch.pipeline()
+                          .addLast(
+                              sslServerInitializer,
+                              new EppServiceHandler(
+                                  RELAY_HOST,
+                                  RELAY_PATH,
+                                  false,
+                                  () -> ID_TOKEN,
+                                  HELLO.getBytes(UTF_8),
+                                  metrics),
+                              new SimpleChannelInboundHandler<FullHttpRequest>() {
+                                @Override
+                                protected void channelRead0(
+                                    ChannelHandlerContext ctx, FullHttpRequest msg) {
+                                  HttpHeaders headersCopy = new DefaultHttpHeaders();
+                                  headersCopy.add(msg.headers());
+                                  capturedRequests.add(
+                                      new CapturedRequest(
+                                          headersCopy, msg.content().toString(UTF_8)));
+                                }
+                              });
+                    }
+                  })
+              .bind(localAddress)
+              .syncUninterruptibly()
+              .channel();
+
+      trustedClient =
+          connectMtlsClient(
+              eventLoopGroup,
+              localAddress,
+              serverSsc.cert(),
+              clientKeyPair,
+              trustedLeaf,
+              intermediateCa);
+      CapturedRequest trustedHello = capturedRequests.poll(10, TimeUnit.SECONDS);
+      assertThat(trustedHello).isNotNull();
+      assertThat(trustedHello.body()).isEqualTo(HELLO);
+      assertThat(trustedHello.headers().get(ProxyHttpHeaders.CERTIFICATE_HASH))
+          .isEqualTo(getCertificateHash(trustedLeaf));
+      assertThat(trustedHello.headers().get(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED))
+          .isEqualTo("true");
+      assertThat(trustedHello.headers().get(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES))
+          .isEqualTo("epp1.example.tld,epp2.example.tld");
+
+      untrustedClient =
+          connectMtlsClient(
+              eventLoopGroup, localAddress, serverSsc.cert(), clientKeyPair, untrustedLeaf);
+      CapturedRequest untrustedHello = capturedRequests.poll(10, TimeUnit.SECONDS);
+      assertThat(untrustedHello).isNotNull();
+      assertThat(untrustedHello.body()).isEqualTo(HELLO);
+      assertThat(untrustedHello.headers().get(ProxyHttpHeaders.CERTIFICATE_HASH))
+          .isEqualTo(getCertificateHash(untrustedLeaf));
+      assertThat(untrustedHello.headers().get(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED))
+          .isEqualTo("false");
+      assertThat(untrustedHello.headers().contains(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES))
+          .isFalse();
+    } finally {
+      if (trustedClient != null) {
+        trustedClient.close().syncUninterruptibly();
+      }
+      if (untrustedClient != null) {
+        untrustedClient.close().syncUninterruptibly();
+      }
+      if (serverChannel != null) {
+        serverChannel.close().syncUninterruptibly();
+      }
+      eventLoopGroup.shutdownGracefully().syncUninterruptibly();
+    }
+  }
+
+  private static Channel connectMtlsClient(
+      EventLoopGroup eventLoopGroup,
+      LocalAddress localAddress,
+      X509Certificate serverCert,
+      KeyPair clientKeyPair,
+      X509Certificate... clientChain)
+      throws Exception {
+    Channel clientChannel =
+        new Bootstrap()
+            .group(eventLoopGroup)
+            .channel(LocalChannel.class)
+            .handler(
+                new ChannelInitializer<LocalChannel>() {
+                  @Override
+                  protected void initChannel(LocalChannel ch) throws Exception {
+                    SslHandler sslHandler =
+                        SslContextBuilder.forClient()
+                            .sslProvider(SslProvider.JDK)
+                            .trustManager(serverCert)
+                            .keyManager(clientKeyPair.getPrivate(), clientChain)
+                            .build()
+                            .newHandler(ch.alloc(), "www.example.tld", 12345);
+                    ch.pipeline().addLast(sslHandler);
+                  }
+                })
+            .connect(localAddress)
+            .syncUninterruptibly()
+            .channel();
+    clientChannel.pipeline().get(SslHandler.class).handshakeFuture().get(10, TimeUnit.SECONDS);
+    return clientChannel;
   }
 }
