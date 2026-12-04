@@ -18,7 +18,6 @@ import dagger.Module;
 import dagger.Subcomponent;
 import google.registry.batch.BatchModule;
 import google.registry.batch.BulkDomainTransferAction;
-import google.registry.batch.CannedScriptExecutionAction;
 import google.registry.batch.DeleteExpiredDomainsAction;
 import google.registry.batch.DeleteLoadTestDataAction;
 import google.registry.batch.DeleteProberDataAction;
@@ -178,8 +177,6 @@ public interface RequestComponent {
   BsaValidateAction bsaValidateAction();
 
   BulkDomainTransferAction bulkDomainTransferAction();
-
-  CannedScriptExecutionAction cannedScriptExecutionAction();
 
   CheckApiAction checkApiAction();
 
