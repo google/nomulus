@@ -94,4 +94,16 @@ class JvmMetricsTests {
             ImmutableList.of("heap"), 1000L,
             ImmutableList.of("non_heap"), 500L);
   }
+
+  @Test
+  public void testGetMaxMemory_undefinedNonHeapMaxReportedAsNegativeOne() {
+    when(mockMemoryMXBean.getNonHeapMemoryUsage())
+        .thenReturn(new MemoryUsage(/* init= */ 50, /* used= */ 100, /* committed= */ 250, -1));
+    jvmMetrics.register();
+
+    assertThat(jvmMetrics.getMaxMemory())
+        .containsExactly(
+            ImmutableList.of("heap"), 1000L,
+            ImmutableList.of("non_heap"), -1L);
+  }
 }
