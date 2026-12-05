@@ -3,7 +3,7 @@
 Scoped Angular/RxJS/Vitest rules for `console-webapp/`. Root `GEMINI.md` still
 applies.
 
-## Angular Signals, RxJS, and `GlobalLoader`
+## Angular Templates, Signals, RxJS, and `GlobalLoader`
 
 -   **Prefer Signal Unions Over `GlobalLoaderService`:** Under zoneless
     `OnPush`, model async/form/modal state with Signal discriminated unions
@@ -27,13 +27,5 @@ applies.
     on list reloads and yields `undefined` when unmatched). Cancel in-flight
     requests on registrar switch via `onCleanup(() => sub.unsubscribe())` or
     `switchMap` so stale responses cannot act on the wrong registrar.
-
-## Review Calibration
-
--   **Shared State:** Verify DOM, tab, or route mutual exclusivity before
-    flagging shared state (e.g., `isLoading`) across views or tabs.
 -   **Nested `@if`:** Never flatten nested `@if (!cond) { @if (...) { ... } }`
     into `@if (cond) { } @else if (...)` with a dummy empty block.
--   **Build & Screenshots:** Avoid over-engineered Gradle checks (`JsonSlurper`
-    `angular.json` parsing, `Copy`-to-`Sync` rewrites) and do not block on
-    `ConsoleScreenshotTest` golden updates that CI catches cleanly.

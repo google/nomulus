@@ -14,27 +14,48 @@
 # limitations under the License.
 
 # Wrapper script to dynamically execute OpenRewrite without modifying build.gradle
+set -euo pipefail
 
-if [ -z "$1" ]; then
+if [ $# -lt 1 ] || [ -z "$1" ]; then
   echo "Usage: $0 <path-to-rewrite.yml>"
   exit 1
 fi
 
-RECIPE_FILE=$(realpath "$1")
+RECIPE_FILE=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1")
 if [ ! -f "$RECIPE_FILE" ]; then
   echo "Error: Recipe file $RECIPE_FILE not found."
   exit 1
 fi
 
-# Extract the name of the recipe from the YAML to activate it
-RECIPE_NAME=$(grep -oP '(?<=name: ).*' "$RECIPE_FILE" | head -n 1)
+# Extract the top-level recipe name from the YAML to activate it (portable awk).
+RECIPE_NAME=$(awk '
+  /^name:[[:space:]]*/ {
+    sub(/^name:[[:space:]]*/, "")
+    sub(/[[:space:]]*(#.*)?$/, "")
+    gsub(/^["'\'']|["'\'']$/, "")
+    print
+    exit
+  }
+' "$RECIPE_FILE")
 
 if [ -z "$RECIPE_NAME" ]; then
-  echo "Error: Could not extract 'name:' from $RECIPE_FILE"
+  echo "Error: Could not extract top-level 'name:' from $RECIPE_FILE"
   exit 1
 fi
 
 INIT_SCRIPT="rewrite-init.gradle"
+CREATED_INIT=false
+COPIED_RECIPE=false
+
+cleanup() {
+  if [[ "$CREATED_INIT" == true ]]; then
+    rm -f "$INIT_SCRIPT"
+  fi
+  if [[ "$COPIED_RECIPE" == true ]]; then
+    rm -f ./rewrite.yml
+  fi
+}
+trap cleanup EXIT
 
 cat << EOF > "$INIT_SCRIPT"
 initscript {
@@ -65,12 +86,13 @@ allprojects {
     apply plugin: org.openrewrite.gradle.RewritePlugin
 }
 EOF
+CREATED_INIT=true
 
 # OpenRewrite reads ./rewrite.yml from the workspace root. Copy the recipe there
 # temporarily unless it already is that file (copying a file onto itself fails,
 # and deleting it afterwards would destroy the user's recipe).
-COPIED_RECIPE=false
-if [[ "$RECIPE_FILE" != "$(realpath -m ./rewrite.yml)" ]]; then
+ROOT_RECIPE=$(python3 -c 'import os; print(os.path.realpath("rewrite.yml"))')
+if [[ "$RECIPE_FILE" != "$ROOT_RECIPE" ]]; then
   cp "$RECIPE_FILE" ./rewrite.yml
   COPIED_RECIPE=true
 fi
@@ -80,9 +102,3 @@ echo "Executing OpenRewrite recipe: $RECIPE_NAME"
 
 echo "Running code formatters to fix Checkstyle line-length and import ordering..."
 ./gradlew spotlessApply javaIncrementalFormatApply
-
-# Clean up temporary files
-rm "$INIT_SCRIPT"
-if [[ "$COPIED_RECIPE" == true ]]; then
-  rm ./rewrite.yml
-fi
