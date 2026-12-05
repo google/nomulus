@@ -78,20 +78,6 @@ public final class GmailClient {
     }
   }
 
-  // TODO(b/510340944): Remove this experiment method
-  public GmailClient(
-      Lazy<Gmail> gmail,
-      Retrier retrier,
-      @Config("isEmailSendingEnabled") boolean isEmailSendingEnabled,
-      @Config("replyToEmailAddress") InternetAddress replyToEmailAddress) {
-
-    this.gmail = gmail;
-    this.retrier = retrier;
-    this.isEmailSendingEnabled = isEmailSendingEnabled;
-    this.replyToEmailAddress = replyToEmailAddress;
-    this.outgoingEmailAddressWithUsername = null;
-  }
-
   /**
    * Sends {@code emailMessage} using {@link Gmail}.
    */
@@ -131,9 +117,7 @@ public final class GmailClient {
     try {
       MimeMessage msg =
           new MimeMessage(Session.getDefaultInstance(new Properties(), /* authenticator= */ null));
-      if (this.outgoingEmailAddressWithUsername != null) {
-        msg.setFrom(this.outgoingEmailAddressWithUsername);
-      }
+      msg.setFrom(this.outgoingEmailAddressWithUsername);
       msg.setReplyTo(
           new InternetAddress[] {emailMessage.replyToEmailAddress().orElse(replyToEmailAddress)});
       msg.addRecipients(
