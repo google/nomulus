@@ -56,6 +56,7 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **Empirical Reproduction:** Before fixing a bug, write a test that reproduces it.
 - **FakeClock and Sleeper:** Use them for any timeout, delay, or expiration logic; never `Thread.sleep()`.
 - **Base Classes:** Leverage `CommandTestCase`, `EppToolCommandTestCase`, etc., for consistent setup.
+- **Sub-`INFO` Log Assertions (`Level.FINE`):** JUL defaults to `Level.INFO` in tests, silently dropping `FINE` logs before reaching `TestLogHandler`. Lower the logger in `@BeforeEach` (`JdkLoggerConfig.getConfig(MyClass.class).setLevel(Level.FINE)`) and always reset `.setLevel(null)` alongside `removeHandler(...)` in `@AfterEach` so logger state never leaks across tests.
 - **Truth:** Prefer `.hasValue(...)` over `.isEqualTo(Optional.of(...))`.
 - **JVM Reuse:** `:core:standardTest` reuses JVMs across test classes, so static state and `System.setProperty` values leak between tests. Give static singletons a `resetForTesting()` hook, publish shared state through a single `volatile` field, and validate inputs before mutating global properties.
 - **Gradle Test Tasks:** In `core`, run `./gradlew :core:standardTest` first (faster than `:core:test`, which adds `fragileTest` and `:console-webapp:buildConsoleWebapp`); pass `-x :console-webapp:buildConsoleWebapp` when running `:core:test` or `:core:fragileTest` on backend-only changes.
