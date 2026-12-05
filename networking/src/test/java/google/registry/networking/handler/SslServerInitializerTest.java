@@ -33,14 +33,18 @@ import static google.registry.networking.handler.SslServerInitializer.formatHost
 import static google.registry.util.DateTimeUtils.minusDays;
 import static google.registry.util.DateTimeUtils.plusDays;
 import static google.registry.util.X509Utils.getCertificateHash;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
+import google.registry.networking.module.CertificateSupplierModule.TlsCredentials;
 import google.registry.testing.FakeClock;
 import google.registry.util.SelfSignedCaCertificate;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -54,18 +58,25 @@ import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalServerChannel;
 import io.netty.handler.ssl.OpenSsl;
+import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslProvider;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.nio.channels.ClosedChannelException;
 import java.security.KeyPair;
 import java.security.PrivateKey;
+import java.security.Security;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -73,7 +84,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.logging.Handler;
@@ -85,9 +100,18 @@ import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.X509TrustManager;
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
 import org.bouncycastle.asn1.x509.KeyPurposeId;
+import org.bouncycastle.cert.X509CertificateHolder;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.bouncycastle.openssl.PEMKeyPair;
+import org.bouncycastle.openssl.PEMParser;
+import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter;
+import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -174,8 +198,7 @@ class SslServerInitializerTest {
         requireClientCert,
         validateClientCert,
         sslProvider,
-        Suppliers.ofInstance(privateKey),
-        Suppliers.ofInstance(ImmutableList.copyOf(certificates)));
+        Suppliers.ofInstance(new TlsCredentials(privateKey, ImmutableList.copyOf(certificates))));
   }
 
   private ChannelHandler getClientHandler(
@@ -254,8 +277,7 @@ class SslServerInitializerTest {
             true,
             false,
             sslProvider,
-            Suppliers.ofInstance(ssc.key()),
-            Suppliers.ofInstance(ImmutableList.of(ssc.cert())));
+            Suppliers.ofInstance(new TlsCredentials(ssc.key(), ImmutableList.of(ssc.cert()))));
     EmbeddedChannel channel = new EmbeddedChannel();
     ChannelPipeline pipeline = channel.pipeline();
     pipeline.addLast(sslServerInitializer);
@@ -264,6 +286,164 @@ class SslServerInitializerTest {
     SslHandler sslHandler = (SslHandler) firstHandler;
     assertThat(sslHandler.engine().getNeedClientAuth()).isTrue();
     assertThat(channel.isActive()).isTrue();
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideTestCombinations")
+  void testSuccess_cachesSslContextAndRebuildsOnAtomicRotation(SslProvider sslProvider)
+      throws Exception {
+    SelfSignedCaCertificate ssc1 = SelfSignedCaCertificate.create(SSL_HOST, new FakeClock());
+    SelfSignedCaCertificate ssc2 = SelfSignedCaCertificate.create(SSL_HOST, new FakeClock());
+    AtomicReference<TlsCredentials> credentialsRef =
+        new AtomicReference<>(new TlsCredentials(ssc1.key(), ImmutableList.of(ssc1.cert())));
+    SslServerInitializer<EmbeddedChannel> initializer =
+        new SslServerInitializer<>(true, false, sslProvider, credentialsRef::get);
+
+    EmbeddedChannel channel1 = new EmbeddedChannel(initializer);
+    SslContext firstContext = initializer.getOrBuildSslContext();
+    EmbeddedChannel channel2 = new EmbeddedChannel(initializer);
+    SslContext reusedContext = initializer.getOrBuildSslContext();
+    assertThat(reusedContext).isSameInstanceAs(firstContext);
+
+    credentialsRef.set(new TlsCredentials(ssc2.key(), ImmutableList.of(ssc2.cert())));
+    EmbeddedChannel channel3 = new EmbeddedChannel(initializer);
+    SslContext rotatedContext = initializer.getOrBuildSslContext();
+    assertThat(rotatedContext).isNotSameInstanceAs(firstContext);
+    assertThat(initializer.getOrBuildSslContext()).isSameInstanceAs(rotatedContext);
+
+    channel1.finishAndReleaseAll();
+    channel2.finishAndReleaseAll();
+    channel3.finishAndReleaseAll();
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideTestCombinations")
+  void testSuccess_reusesCachedSslContextForReparsedIdenticalPem(SslProvider sslProvider)
+      throws Exception {
+    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+      Security.addProvider(new BouncyCastleProvider());
+    }
+    SelfSignedCaCertificate caSsc = SelfSignedCaCertificate.create(new FakeClock());
+    KeyPair keyPair = getKeyPair();
+    X509Certificate serverCert = signKeyPair(caSsc, keyPair, SSL_HOST);
+    byte[] pemBytes = encodePem(serverCert, caSsc.cert(), keyPair.getPrivate());
+
+    TlsCredentials firstCredentials = parsePemCredentials(pemBytes);
+    TlsCredentials secondCredentials = parsePemCredentials(pemBytes);
+    assertThat(firstCredentials).isNotSameInstanceAs(secondCredentials);
+    assertThat(firstCredentials.privateKey()).isNotSameInstanceAs(secondCredentials.privateKey());
+    assertThat(firstCredentials.certificates().get(0))
+        .isNotSameInstanceAs(secondCredentials.certificates().get(0));
+    assertThat(firstCredentials).isEqualTo(secondCredentials);
+
+    AtomicReference<TlsCredentials> credentialsRef = new AtomicReference<>(firstCredentials);
+    SslServerInitializer<EmbeddedChannel> initializer =
+        new SslServerInitializer<>(true, false, sslProvider, credentialsRef::get);
+
+    SslContext firstContext = initializer.getOrBuildSslContext();
+    credentialsRef.set(secondCredentials);
+    SslContext secondContext = initializer.getOrBuildSslContext();
+    assertThat(secondContext).isSameInstanceAs(firstContext);
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideTestCombinations")
+  void testSuccess_staleCredentialReadDoesNotOverwriteRotatedSslContext(SslProvider sslProvider)
+      throws Exception {
+    SelfSignedCaCertificate ssc1 = SelfSignedCaCertificate.create(SSL_HOST, new FakeClock());
+    SelfSignedCaCertificate ssc2 = SelfSignedCaCertificate.create(SSL_HOST, new FakeClock());
+    TlsCredentials credsV1 = new TlsCredentials(ssc1.key(), ImmutableList.of(ssc1.cert()));
+    TlsCredentials credsV2 = new TlsCredentials(ssc2.key(), ImmutableList.of(ssc2.cert()));
+
+    CountDownLatch threadBInsideLock = new CountDownLatch(1);
+    CountDownLatch threadAReadStaleV1 = new CountDownLatch(1);
+    AtomicReference<Thread> threadBRef = new AtomicReference<>();
+    AtomicInteger threadBCalls = new AtomicInteger();
+    AtomicInteger threadACalls = new AtomicInteger();
+
+    SslServerInitializer<EmbeddedChannel> initializer =
+        new SslServerInitializer<>(
+            true,
+            false,
+            sslProvider,
+            () -> {
+              if (Thread.currentThread() == threadBRef.get()) {
+                if (threadBCalls.incrementAndGet() == 2) {
+                  // Thread B now holds synchronized (this); let Thread A read stale V1 outside
+                  // the monitor and block waiting to enter synchronized (this).
+                  threadBInsideLock.countDown();
+                  try {
+                    if (!threadAReadStaleV1.await(5, TimeUnit.SECONDS)) {
+                      throw new IllegalStateException("Timed out waiting for Thread A fast read");
+                    }
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted waiting for Thread A", e);
+                  }
+                }
+                return credsV2;
+              }
+              if (threadACalls.getAndIncrement() == 0) {
+                // Thread A reads stale V1 before entering synchronized (this).
+                threadAReadStaleV1.countDown();
+                return credsV1;
+              }
+              // Thread A re-reads inside synchronized (this) and observes rotated V2.
+              return credsV2;
+            });
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<SslContext> futureB =
+          executor.submit(
+              () -> {
+                threadBRef.set(Thread.currentThread());
+                return initializer.getOrBuildSslContext();
+              });
+      assertThat(threadBInsideLock.await(5, TimeUnit.SECONDS)).isTrue();
+
+      Future<SslContext> futureA = executor.submit(initializer::getOrBuildSslContext);
+
+      SslContext contextB = futureB.get(10, TimeUnit.SECONDS);
+      SslContext contextA = futureA.get(10, TimeUnit.SECONDS);
+      assertThat(contextA).isSameInstanceAs(contextB);
+      assertThat(initializer.getOrBuildSslContext()).isSameInstanceAs(contextB);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static byte[] encodePem(Object... objects) throws Exception {
+    ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+    try (JcaPEMWriter pemWriter = new JcaPEMWriter(new OutputStreamWriter(outputStream, UTF_8))) {
+      for (Object object : objects) {
+        pemWriter.writeObject(object);
+      }
+    }
+    return outputStream.toByteArray();
+  }
+
+  private static TlsCredentials parsePemCredentials(byte[] pemBytes) throws Exception {
+    JcaPEMKeyConverter keyConverter =
+        new JcaPEMKeyConverter().setProvider(BouncyCastleProvider.PROVIDER_NAME);
+    JcaX509CertificateConverter certConverter =
+        new JcaX509CertificateConverter().setProvider(BouncyCastleProvider.PROVIDER_NAME);
+    PrivateKey privateKey = null;
+    ImmutableList.Builder<X509Certificate> certs = ImmutableList.builder();
+    try (PEMParser pemParser =
+        new PEMParser(new InputStreamReader(new ByteArrayInputStream(pemBytes), UTF_8))) {
+      Object obj;
+      while ((obj = pemParser.readObject()) != null) {
+        if (obj instanceof PEMKeyPair keyPair) {
+          privateKey = keyConverter.getKeyPair(keyPair).getPrivate();
+        } else if (obj instanceof PrivateKeyInfo keyInfo) {
+          privateKey = keyConverter.getPrivateKey(keyInfo);
+        } else if (obj instanceof X509CertificateHolder certHolder) {
+          certs.add(certConverter.getCertificate(certHolder));
+        }
+      }
+    }
+    return new TlsCredentials(privateKey, certs.build());
   }
 
   @ParameterizedTest
@@ -332,8 +512,8 @@ class SslServerInitializerTest {
             true,
             true,
             sslProvider,
-            Suppliers.ofInstance(serverSsc.key()),
-            Suppliers.ofInstance(ImmutableList.of(serverSsc.cert()))));
+            Suppliers.ofInstance(
+                new TlsCredentials(serverSsc.key(), ImmutableList.of(serverSsc.cert())))));
     SelfSignedCaCertificate clientSsc =
         SelfSignedCaCertificate.create(
             "CLIENT", minusDays(Instant.now(), 2), plusDays(Instant.now(), 1));
@@ -407,6 +587,16 @@ class SslServerInitializerTest {
         nettyExtension.getServerChannel(),
         channel -> channel.attr(CLIENT_CERTIFICATE_PROMISE_KEY).get().get(),
         CertificateExpiredException.class);
+    // Even rejected handshakes must invalidate the server-side session so it cannot be resumed.
+    assertThat(
+            nettyExtension
+                .getServerChannel()
+                .pipeline()
+                .get(SslHandler.class)
+                .engine()
+                .getSession()
+                .isValid())
+        .isFalse();
   }
 
   @ParameterizedTest
@@ -558,8 +748,9 @@ class SslServerInitializerTest {
             true,
             validateClientCert,
             sslProvider,
-            Suppliers.ofInstance(sharedServerSsc.key()),
-            Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+            Suppliers.ofInstance(
+                new TlsCredentials(
+                    sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
             trustManager),
         null,
         clientKey,
@@ -657,8 +848,9 @@ class SslServerInitializerTest {
                   true,
                   true,
                   sslProvider,
-                  Suppliers.ofInstance(sharedServerSsc.key()),
-                  Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+                  Suppliers.ofInstance(
+                      new TlsCredentials(
+                          sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
                   Optional.of(sharedTrustManager)),
               promiseObserver,
               sharedClientKeyPair.getPrivate(),
@@ -736,8 +928,9 @@ class SslServerInitializerTest {
             true,
             true,
             sslProvider,
-            Suppliers.ofInstance(sharedServerSsc.key()),
-            Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+            Suppliers.ofInstance(
+                new TlsCredentials(
+                    sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
             Optional.of(sharedTrustManager)));
     nettyExtension.setUpClient(
         localAddress,
@@ -846,8 +1039,9 @@ class SslServerInitializerTest {
               true,
               true,
               sslProvider,
-              Suppliers.ofInstance(sharedServerSsc.key()),
-              Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+              Suppliers.ofInstance(
+                  new TlsCredentials(
+                      sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
               Optional.of(sharedTrustManager)),
           promiseCanceler);
       nettyExtension.setUpClient(
@@ -895,8 +1089,9 @@ class SslServerInitializerTest {
             true,
             true,
             sslProvider,
-            Suppliers.ofInstance(sharedServerSsc.key()),
-            Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+            Suppliers.ofInstance(
+                new TlsCredentials(
+                    sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
             Optional.of(sharedTrustManager));
 
     Map<String, ObservedClient> observedByHash = new ConcurrentHashMap<>();
@@ -1029,7 +1224,7 @@ class SslServerInitializerTest {
   @MethodSource("provideTestCombinations")
   void testSuccess_untrustedClientCert_stillSucceedsHandshakeWithEmptyHostnames(
       SslProvider sslProvider) throws Exception {
-    // Use the public 5-arg constructor (default JVM truststore) with an untrusted non-CA leaf so
+    // Use the public 4-arg constructor (default JVM truststore) with an untrusted non-CA leaf so
     // handshake stays open for legacy fingerprint-pinned certs while chain validation fails.
     X509Certificate untrustedLeafCert =
         signKeyPairWithSans(
@@ -1046,8 +1241,9 @@ class SslServerInitializerTest {
                   true,
                   true,
                   sslProvider,
-                  Suppliers.ofInstance(sharedServerSsc.key()),
-                  Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert()))),
+                  Suppliers.ofInstance(
+                      new TlsCredentials(
+                          sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert())))),
               null,
               sharedClientKeyPair.getPrivate(),
               untrustedLeafCert);
@@ -1136,8 +1332,9 @@ class SslServerInitializerTest {
             true,
             true,
             sslProvider,
-            Suppliers.ofInstance(sharedServerSsc.key()),
-            Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+            Suppliers.ofInstance(
+                new TlsCredentials(
+                    sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
             Optional.of(sharedTrustManager)));
     nettyExtension.setUpClient(
         localAddress,
@@ -1230,8 +1427,9 @@ class SslServerInitializerTest {
                 false,
                 true,
                 SslProvider.JDK,
-                Suppliers.ofInstance(sharedServerSsc.key()),
-                Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert()))));
+                Suppliers.ofInstance(
+                    new TlsCredentials(
+                        sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert())))));
   }
 
   @Test
@@ -1243,8 +1441,9 @@ class SslServerInitializerTest {
                 true,
                 false,
                 SslProvider.JDK,
-                Suppliers.ofInstance(sharedServerSsc.key()),
-                Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+                Suppliers.ofInstance(
+                    new TlsCredentials(
+                        sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
                 null));
     assertThrows(
         IllegalArgumentException.class,
@@ -1253,9 +1452,239 @@ class SslServerInitializerTest {
                 true,
                 false,
                 SslProvider.JDK,
-                Suppliers.ofInstance(sharedServerSsc.key()),
-                Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
+                Suppliers.ofInstance(
+                    new TlsCredentials(
+                        sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
                 Optional.empty()));
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<Arguments> provideTestCombinationsWithProtocols() {
+    Stream.Builder<Arguments> args = Stream.builder();
+    for (String protocol : ImmutableList.of("TLSv1.2", "TLSv1.3")) {
+      args.add(Arguments.of(SslProvider.JDK, protocol));
+      if (OpenSsl.isAvailable()) {
+        args.add(Arguments.of(SslProvider.OPENSSL, protocol));
+      }
+    }
+    return args.build();
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideTestCombinationsWithProtocols")
+  void testSuccess_cachedSslContext_twoConnectionsThreeTierChainPreservesIntermediates(
+      SslProvider sslProvider, String protocol) throws Exception {
+    X509Certificate threeTierLeaf =
+        signKeyPair(
+            sharedIntermediateKeyPair.getPrivate(),
+            sharedIntermediateCa,
+            sharedClientKeyPair,
+            "ignored.cn.example",
+            LONG_VALID_FROM,
+            LONG_VALID_TO,
+            "epp.resumption.example");
+
+    SslServerInitializer<LocalChannel> sharedServerInitializer =
+        new SslServerInitializer<>(
+            true,
+            true,
+            sslProvider,
+            Suppliers.ofInstance(
+                new TlsCredentials(
+                    sharedServerSsc.key(), ImmutableList.of(sharedServerSsc.cert()))),
+            Optional.of(sharedTrustManager));
+
+    AtomicInteger serverCertVerifications = new AtomicInteger();
+    X509TrustManager baseServerTrustManager = createTrustManager(sharedServerSsc.cert());
+    X509TrustManager countingServerTrustManager =
+        new X509TrustManager() {
+          @Override
+          public void checkClientTrusted(X509Certificate[] chain, String authType)
+              throws CertificateException {
+            baseServerTrustManager.checkClientTrusted(chain, authType);
+          }
+
+          @Override
+          public void checkServerTrusted(X509Certificate[] chain, String authType)
+              throws CertificateException {
+            serverCertVerifications.incrementAndGet();
+            baseServerTrustManager.checkServerTrusted(chain, authType);
+          }
+
+          @Override
+          public X509Certificate[] getAcceptedIssuers() {
+            return baseServerTrustManager.getAcceptedIssuers();
+          }
+        };
+
+    // Share one JDK client SslContext across both connections so the client actively attempts both
+    // RFC 5077 TLS 1.2 session tickets and TLS 1.3 PSKs against both JDK and OPENSSL servers.
+    SslContext sharedClientSslContext =
+        SslContextBuilder.forClient()
+            .trustManager(countingServerTrustManager)
+            .keyManager(sharedClientKeyPair.getPrivate(), threeTierLeaf, sharedIntermediateCa)
+            .sslProvider(SslProvider.JDK)
+            .protocols(protocol)
+            .build();
+
+    record ObservedConnection(
+        boolean chainValidated,
+        ImmutableList<String> hostnames,
+        int peerCertCount,
+        String sessionIdHex) {}
+
+    List<CompletableFuture<ObservedConnection>> observedConnections =
+        ImmutableList.of(new CompletableFuture<>(), new CompletableFuture<>());
+    AtomicInteger connectionIndex = new AtomicInteger();
+    LocalAddress localAddress =
+        new LocalAddress("SESSION_RESUMPTION_3TIER_" + sslProvider + "_" + protocol);
+    EventLoopGroup eventLoopGroup = new DefaultEventLoopGroup(2);
+    Channel serverChannel = null;
+    try {
+      serverChannel =
+          new ServerBootstrap()
+              .group(eventLoopGroup)
+              .channel(LocalServerChannel.class)
+              .childHandler(
+                  new ChannelInitializer<LocalChannel>() {
+                    @Override
+                    protected void initChannel(LocalChannel ch) {
+                      int idx = connectionIndex.getAndIncrement();
+                      ch.pipeline()
+                          .addLast(sharedServerInitializer)
+                          .addLast(
+                              new ChannelInboundHandlerAdapter() {
+                                @Override
+                                public void channelActive(ChannelHandlerContext ctx)
+                                    throws Exception {
+                                  ch.attr(CLIENT_CERTIFICATE_PROMISE_KEY)
+                                      .get()
+                                      .addListener(
+                                          future -> {
+                                            if (future.isSuccess()) {
+                                              try {
+                                                SSLSession session =
+                                                    ch.pipeline()
+                                                        .get(SslHandler.class)
+                                                        .engine()
+                                                        .getSession();
+                                                boolean validated =
+                                                    ch.attr(CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY)
+                                                        .get();
+                                                ImmutableList<String> hosts =
+                                                    ch.attr(CLIENT_CERTIFICATE_HOSTNAMES_KEY).get();
+                                                String sessionId =
+                                                    HexFormat.of().formatHex(session.getId());
+                                                observedConnections
+                                                    .get(idx)
+                                                    .complete(
+                                                        new ObservedConnection(
+                                                            validated,
+                                                            hosts,
+                                                            session.getPeerCertificates().length,
+                                                            sessionId));
+                                              } catch (SSLPeerUnverifiedException
+                                                  | RuntimeException e) {
+                                                observedConnections
+                                                    .get(idx)
+                                                    .completeExceptionally(e);
+                                              }
+                                            } else {
+                                              observedConnections
+                                                  .get(idx)
+                                                  .completeExceptionally(future.cause());
+                                            }
+                                          });
+                                  super.channelActive(ctx);
+                                }
+
+                                @Override
+                                @SuppressWarnings("FutureReturnValueIgnored")
+                                public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                                  // Echo application data so TLS 1.3 NewSessionTicket records
+                                  // sent after Finished are flushed and processed by the client
+                                  // before connection #1 closes.
+                                  ctx.writeAndFlush(msg);
+                                }
+                              });
+                    }
+                  })
+              .bind(localAddress)
+              .syncUninterruptibly()
+              .channel();
+
+      for (int i = 0; i < 2; i++) {
+        CountDownLatch echoReceived = new CountDownLatch(1);
+        Channel clientChannel =
+            new Bootstrap()
+                .group(eventLoopGroup)
+                .channel(LocalChannel.class)
+                .handler(
+                    new ChannelInitializer<LocalChannel>() {
+                      @Override
+                      protected void initChannel(LocalChannel ch) {
+                        SslHandler sslHandler =
+                            sharedClientSslContext.newHandler(ch.alloc(), SSL_HOST, SSL_PORT);
+                        SSLEngine sslEngine = sslHandler.engine();
+                        SSLParameters sslParameters = sslEngine.getSSLParameters();
+                        sslParameters.setEndpointIdentificationAlgorithm("HTTPS");
+                        sslEngine.setSSLParameters(sslParameters);
+                        ch.pipeline()
+                            .addLast(sslHandler)
+                            .addLast(
+                                new ChannelInboundHandlerAdapter() {
+                                  @Override
+                                  public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                                    ByteBuf buf = (ByteBuf) msg;
+                                    try {
+                                      if ("ping".equals(buf.toString(UTF_8))) {
+                                        echoReceived.countDown();
+                                      }
+                                    } finally {
+                                      buf.release();
+                                    }
+                                  }
+                                });
+                      }
+                    })
+                .connect(localAddress)
+                .syncUninterruptibly()
+                .channel();
+        try {
+          clientChannel
+              .pipeline()
+              .get(SslHandler.class)
+              .handshakeFuture()
+              .get(10, TimeUnit.SECONDS);
+          clientChannel
+              .writeAndFlush(Unpooled.wrappedBuffer("ping".getBytes(UTF_8)))
+              .syncUninterruptibly();
+          assertThat(echoReceived.await(10, TimeUnit.SECONDS)).isTrue();
+        } finally {
+          clientChannel.close().syncUninterruptibly();
+        }
+      }
+
+      ObservedConnection first = observedConnections.get(0).get(10, TimeUnit.SECONDS);
+      ObservedConnection second = observedConnections.get(1).get(10, TimeUnit.SECONDS);
+      assertThat(first.chainValidated()).isTrue();
+      assertThat(first.hostnames()).containsExactly("epp.resumption.example");
+      assertThat(first.peerCertCount()).isEqualTo(2);
+      assertThat(second.chainValidated()).isTrue();
+      assertThat(second.hostnames()).containsExactly("epp.resumption.example");
+      assertThat(second.peerCertCount()).isEqualTo(2);
+      if (!first.sessionIdHex().isEmpty() && !second.sessionIdHex().isEmpty()) {
+        assertThat(second.sessionIdHex()).isNotEqualTo(first.sessionIdHex());
+      }
+      // Every connection must perform a full handshake (verifying the server cert twice) rather
+      // than resuming via session ID or stateless NewSessionTicket.
+      assertThat(serverCertVerifications.get()).isEqualTo(2);
+    } finally {
+      if (serverChannel != null) {
+        serverChannel.close().syncUninterruptibly();
+      }
+      eventLoopGroup.shutdownGracefully().syncUninterruptibly();
+    }
   }
 
   @Test
