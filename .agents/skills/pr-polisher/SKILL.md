@@ -1,9 +1,11 @@
 ---
 name: pr-polisher
 description: >-
-  Automated pre-flight checklist to polish PRs. Use this before declaring a task
-  or PR complete to automatically verify license headers, commit hygiene,
-  formatting, and codebase mandates. Don't use for non-Git changelists.
+  Automated pre-flight checklist to polish local PR commits. Use this before
+  declaring a task or commit complete to verify license headers, commit
+  hygiene, formatting, tests, and codebase mandates. Don't use for reading or
+  responding to GitHub/Reviewable PR reviews (use pr-review) or non-Git
+  changelists.
 ---
 
 # PR Polisher
@@ -24,24 +26,22 @@ Do not ask for permission. Do not wait for the user to remind you. Run the full 
    python3 .agents/skills/pr-polisher/scripts/check_diff.py
    ```
 
-2. **Run Formatting Validation**
-   Always run the project's formatting tools to ensure checkstyle and Google Java Format passes.
+2. **Apply Formatting Fixes If Step 1 Reports Errors**
+   Step 1 (`check_diff.py`) already runs `./gradlew spotlessCheck javaIncrementalFormatCheck` (`spotless` checks `**/*.gradle`; `javaIncrementalFormat` runs Google Java Format and import sorting on changed Java lines). If it fails, apply fixes and re-run Checkstyle:
    ```bash
-   ./gradlew spotlessCheck javaIncrementalFormatCheck
-   # OR if formatting is needed:
    ./gradlew spotlessApply javaIncrementalFormatApply
    ```
 
-3. **Run Presubmits and Compilation**
-   Ensure that the project builds correctly and all presubmit checks pass. Use scoped builds and pass `-x :console-webapp:buildConsoleWebapp` when only modifying backend Java code to save time, avoid modifying `console-webapp/package-lock.json`, and prevent Angular CLI Node.js version mismatch failures.
+3. **Run Presubmits, Compilation, Checkstyle, and Tests**
+   Ensure presubmits, compilation, Checkstyle (`checkstyleMain`/`checkstyleTest`), and tests pass. Use scoped compile targets for backend-only changes to avoid Docker image builds (`:core:buildToolImage`) and unnecessary `console-webapp` `npmInstallDeps` runs (which can dirty `console-webapp/package-lock.json` or fail on host Node.js mismatches):
    ```bash
-   # Run presubmits
+   # Run presubmits (also executes check_diff_test.py and release script tests)
    ./gradlew runPresubmits
 
-   # Verify compilation (use a scoped build if you only modified one module, e.g., :core)
-   ./gradlew :core:build -x test -x :console-webapp:buildConsoleWebapp
-   # Run standard test suite if modifying core
-   ./gradlew :core:standardTest -x :console-webapp:buildConsoleWebapp
+   # Verify backend compilation & Checkstyle (add :<module>:compileJava for sibling modules)
+   ./gradlew :core:compileJava :core:compileTestJava :core:checkstyleMain :core:checkstyleTest
+   # Run standard test suite if modifying core (add -x :console-webapp:buildConsoleWebapp if running :core:test)
+   ./gradlew :core:standardTest
    ```
 
 4. **Verify PR Scope and Extraneous Files (Line-by-Line Inspection)**
@@ -68,19 +68,10 @@ Do not ask for permission. Do not wait for the user to remind you. Run the full 
 8. **Verify State-Machine and Serialization Hygiene**
    If the diff adds or modifies lifecycle fields (`Status`/`State`/`Stage` enums, nullable timestamps, `TimedTransitionProperty`, Netty handlers, cron/Cloud Tasks pipelines, or Angular view/edit/loading booleans):
    * Confirm multi-step states and transitions are explicit and centralized (Java 25 `sealed` projections + transitioners, `ImmutableMultimap` transition maps, or Angular Signal discriminated unions via `@switch`) rather than scattered `if` guards, ordinal `Enum.compareTo`, or orthogonal booleans.
-   * Confirm no redundant persisted static `state` column is added to wall-clock time-projected entities (`Domain`, `Host`), and no non-`transient` field is added, removed, reordered, or retyped on Protostuff-cached entities (`EppResource`, `DomainBase`, `Domain`, `DomainTransferData`, `GracePeriod`, `DomainDsData`, `HostBase`, `Host`) without a coordinated `@Tag` or cache key-prefix migration.
+   * Confirm no redundant persisted static `state` column is added to wall-clock time-projected entities (`Domain`, `Host`), and no non-`transient` field is added, removed, reordered, or retyped on Protostuff-cached entities (`UpdateAutoTimestampEntity`, `EppResource`, `DomainBase`, `Domain`, `BaseTransferObject`, `DomainTransferData`, `GracePeriodBase`, `GracePeriod`, `DomainDsDataBase`, `DomainDsData`, `HostBase`, `Host`) without a coordinated `@Tag` or cache key-prefix migration.
    * Confirm async pipelines have explicit failure states, return retryable HTTP codes (`503`, not `204`) when Cloud Tasks must retry, and keep external HTTP/email side effects outside DB transactions.
 
-9. **Read ALL Existing PR Review Comments (Paginated)**
-   When an open PR exists, never rely on a single unpaginated `gh api` or `gh pr view` call, which silently truncates and hides inline comments. Fetch all three endpoints with pagination:
-   ```bash
-   gh api --paginate repos/google/nomulus/pulls/<n>/comments --jq '.[] | {path, line, user: .user.login, body}'
-   gh api --paginate repos/google/nomulus/issues/<n>/comments --jq '.[] | {user: .user.login, body}'
-   gh api --paginate repos/google/nomulus/pulls/<n>/reviews --jq '.[] | {user: .user.login, state, body}'
-   ```
-   Confirm every comment is addressed (or explicitly replied to) before declaring the PR polished.
-
-10. **Address Errors, Amend, and Re-Run (Iterative Checking)**
+9. **Address Errors, Amend, and Re-Run (Iterative Checking)**
    If any script throws an error, if scope was reduced, if the commit message was inaccurate, or if formatting changes were applied, you must stage those fixes and amend your commit:
    ```bash
    git add -u

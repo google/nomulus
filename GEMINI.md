@@ -15,29 +15,24 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **No Redundant Qualifications:** NEVER use fully qualified class names (e.g., `java.time.temporal.ChronoUnit.DAYS`) when an import can be used. *Exception:* if the file already imports a class with the same simple name (e.g., `java.util.Date` and `java.sql.Date`), one must remain fully qualified.
 - **Static Imports for Utilities:** Statically import methods from utility classes like `DateTimeUtils` or `CacheUtils` (e.g., `toInstant(...)`, not `DateTimeUtils.toInstant(...)`).
 - **Checkstyle:** Proactively avoid common checkstyle errors (line length > 100, formatting, unused imports) when first writing code.
-- **Formatting Tools:** Never hand-roll scripts or regexes to fix formatting. Run `./gradlew spotlessApply` (imports) and `./gradlew javaIncrementalFormatApply` (or `google-java-format --replace <files>`) for Java formatting.
+- **Formatting Tools:** Never hand-roll scripts or regexes to fix formatting. Run `./gradlew spotlessApply` (`*.gradle` files) and `./gradlew javaIncrementalFormatApply` (Java formatting and import sorting on changed lines; or `google-java-format --replace <files>`). Checkstyle runs via `checkstyleMain`/`checkstyleTest`.
 - **License Headers:** New files use the current year (e.g., 2026). Existing files retain their original year.
 
 ### 2. Time and Precision
 - **UTC:** Never use `ZoneId.of("UTC")`; use statically imported `ZoneOffset.UTC`.
 - **Clock Injection:** Avoid `Instant.now()`, `OffsetDateTime.now()`, and `System.currentTimeMillis()`. Inject `google.registry.util.Clock` (production) or `google.registry.testing.FakeClock` (tests). Use `clock.nowDate()` for a UTC `LocalDate` and `clock.nowDateTime()` for a UTC `OffsetDateTime`.
 - **Test Timestamps:** Prefer fixed constants (e.g., `Instant.parse("2024-03-27T10:15:30.105Z")`) over capturing `clock.now()` to avoid flakiness.
-- **Beam Pipelines:** `Clock` is serializable; pass it through the `DoFn` constructor or Dagger provider methods in the pipeline module.
-- **Command-Line Tools:** Use a package-private `@Inject Clock clock;` field in `Command` implementations and set `command.clock = fakeClock;` in the test's `@BeforeEach` (base classes like `EppToolCommandTestCase` do this for generic command types).
 - **Serialization Precision (`.000Z`):** Format `Instant`s with statically imported `formatInstant(...)` from `DateTimeUtils`, never `Instant.toString()` (which drops `.000Z` for whole seconds). Keep this in mind when editing `.xml`/`.yaml` test data.
 
 ### 3. Dependency Injection (Dagger)
 - **Concrete Types:** Dagger `inject` methods must use explicit concrete types; generic `inject(Command)` methods do not work.
-- **Test Components:** Use `TestRegistryToolComponent` for command-line tool tests to bridge `main` and `nonprod/test` source sets.
 
 ### 4. Database Consistency
 - **Top-Level Transactions:** Define `tm().transact(...)` at the highest level of the call chain (Action, Command, or Flow) so all work is atomic and covered by retries.
 - **DAO Methods:** Never open transactions inside low-level DAO methods; use `tm().assertInTransaction()`.
 - **`reTransact`:** Use `tm().reTransact(...)` for utility methods or Caffeine cache loaders reachable from both transactional and non-transactional paths (it joins an existing transaction or starts a new one). Test helpers may use `tm().reTransact(tm()::getTxTime)`, but NEVER `tm().transact(() -> tm().reTransact(...))`; when exact DB time is not needed, use a fixed static `Instant.parse(...)` constant. In production code, wrap the *caller* in a transaction instead of adding `reTransact()` around `getTxTime()`.
 - **`tm()` vs. `replicaTm()`:** Transaction state lives in a static `ThreadLocal` shared by every `JpaTransactionManagerImpl`, so a `replicaTm()` call inside a `tm()` transaction (or vice versa) is a nested transaction on the *outer* database. Finish one before starting the other.
-- **2-PR Schema Split:** Read `db/README.md` before any schema change. Never combine Flyway scripts (`db/src/main/resources/sql/flyway/V*.sql`) with Java ORM changes in one PR, because servers mid-rollout fail on unmigrated columns:
-    1. **PR #1 (Schema Only):** the Flyway script, `flyway.txt` (`:db:generateFlywayIndex`), `nomulus.golden.sql` (`:nom:generate_golden_file`), and ER diagrams. **Zero `.java` or `db-schema.sql.generated` changes.**
-    2. **PR #2 (ORM):** after PR #1 is deployed to production: entity/flow changes, tests, and the regenerated `db-schema.sql.generated` (`generateSqlSchema`).
+- **2-PR Schema Split:** Read `db/README.md` before any schema change. Never mix Flyway scripts (`db/src/main/resources/sql/flyway/V*.sql`) with Java ORM or `db-schema.sql.generated` changes in one PR; ship schema-only first (`flyway.txt`, `nomulus.golden.sql`, ER diagrams), then ORM/entity changes after prod deploy.
 
 ### 5. Java, Guava, and Nomulus Idioms
 - **Compiler Warnings are Errors (`-Werror`):** `@SuppressWarnings` is not repeatable; merge suppressions: `@SuppressWarnings({"unchecked", "MustBeClosedChecker"})`.
@@ -49,22 +44,12 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **Magic Numbers:** Document hardcoded limits with an inline comment explaining the rationale.
 - **No Unnecessary Casts:** e.g., avoid `(Instant) fakeClock.now()` if it compiles without the cast.
 - **Visibility:** Never write `/* package */`; leave the modifier blank for package-private.
-- **Model Layering:** Do not add new `google.registry.model` -> `google.registry.flows` dependencies. Put shared helpers in `google.registry.util` (e.g., `DomainNameUtils`).
-- **Nullable `ImmutableObject` Sets:** Back nullable `Set` fields with a getter returning `ImmutableSortedSet` (e.g., `nullToEmptyImmutableSortedCopy`) and annotate the field with `@GetterDelegate` so `toString`, diffs, and `ModelUtils.getFieldValues()` use the getter.
-- **Partial JSON Updates:** With Gson-deserialized partial updates, an omitted field is `null` and must preserve the stored value, while an explicit `[]` clears it. Validate list contents fail-closed (trim entries, reject `null` elements, enforce formats and size limits).
-- **JAXB Optional Attributes:** Optional XML attributes with a default (e.g., fee `standard` / `refundable`, driven by `FeeType`) are `Boolean` fields left `null` when equal to the default so JAXB omits them.
-- **Allocation Tokens:** Check single-use semantics with `tokenType.isOneTimeUse()`, not comparisons against specific `TokenType` values.
-- **Console Actions:** Derive EPP superuser execution from the action type after the permission check, never from `user.getUserRoles().isAdmin()`. Prefix `ConsoleUpdateHistory` descriptions with the registrar ID and `ConsoleUpdateHistory.DESCRIPTION_SEPARATOR` so registrar history queries find them.
-- **CSV Output:** Build formats with `CSVFormat.DEFAULT.builder().setRecordSeparator('\n').get()` (`build()` is deprecated and the default separator is `\r\n`).
 - **Kubernetes JVM Flags:** When changing `JDK_JAVA_OPTIONS`, update every container in every manifest under `jetty/kubernetes/` and `proxy/kubernetes/` (some deployments have multiple containers) so all pods and rollbacks stay in parity.
 - **Node Version:** Keep the `node` block in the root `build.gradle` and the Node install in `release/builder/build.sh` on the same version.
 
 ### 6. Explicit State Machines and Lifecycle Design
 - **Model Multi-Step Lifecycles Explicitly:** Whenever an entity, protocol handler, async pipeline, or UI flow has 3+ states or coupled lifecycle fields (status sets + nullable timestamps, Netty connection phases, multi-step cron/Beam/GCS stages, or Angular view/edit/async states), model states and legal transitions explicitly using native language constructs—Java 25 `sealed interface` + `record` + exhaustive `switch`, Guava `ImmutableMultimap`/`ImmutableTable` transition maps, or Angular Signal discriminated unions rendered via `@switch`. Do not add third-party FSM frameworks, scatter state across orthogonal booleans or nullable timestamp constellations, or gate stage transitions with ordinal `Enum.compareTo`.
-- **Time-Projected Entities (Wall-Clock Caveat):** Core EPP resources (`Domain`, `Host`) and `TimedTransitionProperty<V>` schedules (`Tld`, `AllocationToken`, `FeatureFlag`) advance state purely as wall-clock time passes (`cloneProjectedAtTime(now)` or `clock.now()`) with no code executing at transition boundaries. Never persist a redundant static `state` column on time-projected entities like `Domain` or `Host` (it drifts immediately as time advances). Instead, derive a total `sealed` state projection from `(entity, now)`, centralize mutations through one transitioner, and enforce `TimedTransitionProperty` transition graphs at build and YAML-deserialization time—never call raw `TimedTransitionProperty.fromValueMap(...)` for stateful enums (`TldState`, `TokenStatus`).
-- **Valkey / Redis Protostuff Compatibility (`SimplifiedJedisClient`):** `Domain`, `Host`, and embedded transfer/grace-period/DS types serialize to shared Valkey via Protostuff `RuntimeSchema` without `@Tag` annotations. Never add, remove, reorder, or retype non-`transient` fields on `EppResource`, `DomainBase`, `Domain`, `DomainTransferData`, `GracePeriod`, `DomainDsData`, `HostBase`, or `Host` without first coordinating a `@Tag` or cache key-prefix migration across rolling upgrades.
-- **Async Pipelines and Side-Effect Boundaries:** Do not coordinate multi-step cron, Cloud Tasks, Dataflow, or GCS workflows solely through `Cursor` rows, GCS prefix scans, and Cloud Tasks retry counts. Persist explicit durable job/stage rows with a terminal failure state, return HTTP `503` (never `204`) when a Cloud Task must retry, and keep external HTTP, email, and task-enqueue side effects outside SERIALIZABLE database transactions.
-- **Netty and Console UI Lifecycles:** Model Netty connection, relay, and quota phases with explicit state types, bundle rotated TLS key/certificate/`SslContext` atomically under one supplier (never split expiration timers), and cover stateful handlers in full-pipeline `LocalChannel` tests. In `console-webapp/` (zoneless `OnPush`), represent async/form/modal states with signal-backed discriminated unions, cancel/timeout in-flight requests via RxJS (`timeout()`, `switchMap`, `takeUntilDestroyed`), and avoid plain mutable state fields or detached global timers.
+- **Netty Lifecycles & Retry Buffers:** Model Netty connection, relay, and quota phases with explicit state types, bundle rotated TLS key/certificate/`SslContext` atomically under one supplier (never split expiration timers), call `ByteBufHolder.retainedDuplicate()` (never `retain()`) before retryable outbound Netty writes so retries do not share a mutated `readerIndex`, and cover stateful handlers in full-pipeline `LocalChannel` tests. (See `core/AGENTS.md` for EPP entity, Valkey Protostuff, and async pipeline lifecycle rules, and `console-webapp/AGENTS.md` for Angular Signal/RxJS rules.)
 
 ## Testing
 - **Mandatory Proactive Testing:** Write and update tests alongside every code change without being asked. New features, bug fixes, and logic changes require coverage in the corresponding `*Test.java` (including edge cases).
@@ -73,13 +58,13 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **Base Classes:** Leverage `CommandTestCase`, `EppToolCommandTestCase`, etc., for consistent setup.
 - **Truth:** Prefer `.hasValue(...)` over `.isEqualTo(Optional.of(...))`.
 - **JVM Reuse:** `:core:standardTest` reuses JVMs across test classes, so static state and `System.setProperty` values leak between tests. Give static singletons a `resetForTesting()` hook, publish shared state through a single `volatile` field, and validate inputs before mutating global properties.
-- **Gradle Test Tasks:** In `core`, run `./gradlew :core:standardTest -x :console-webapp:buildConsoleWebapp` first (faster than `test`, which adds `fragileTest`); run the full `test` task only after it passes.
+- **Gradle Test Tasks:** In `core`, run `./gradlew :core:standardTest` first (faster than `:core:test`, which adds `fragileTest` and `:console-webapp:buildConsoleWebapp`); pass `-x :console-webapp:buildConsoleWebapp` when running `:core:test` or `:core:fragileTest` on backend-only changes.
 - **SQL Integration:** Whenever a schema, Flyway script, or JPA entity changes, also run `./gradlew :db:test` and `./gradlew :core:sqlIntegrationTest`.
 
 ## Build Strategy
-- **Compile Before Testing:** Run `./gradlew :core:build -x test -x :console-webapp:buildConsoleWebapp` for backend-only changes (pass `-x :console-webapp:buildConsoleWebapp` so `:core:processResources` does not trigger `npmInstallDeps`, dirtying `console-webapp/package-lock.json` or failing on host Node.js version mismatches). Run `./gradlew build -x test` when `console-webapp/` is modified.
+- **Compile Before Testing:** For backend-only changes, run `./gradlew :core:compileJava :core:compileTestJava :core:checkstyleMain :core:checkstyleTest` (and `:<module>:compileJava :<module>:compileTestJava` for touched sibling modules like `:proxy`, `:networking`, `:prober`, `:jetty`, `:util`). Avoid bare `:core:build` or root `build` for backend-only edits because `:core:build` triggers Docker `:core:buildToolImage` and root `build` triggers `console-webapp` `npmInstallDeps` (which can dirty `console-webapp/package-lock.json` or fail on host Node.js version mismatches). Run `./gradlew build -x test` when `console-webapp/` is modified.
 - **Package Lock:** Revert `console-webapp/package-lock.json` (`git checkout console-webapp/package-lock.json`) before committing unless NPM dependencies intentionally changed.
-- **Formatting Failures:** Never declare success if `spotlessCheck`, `javaIncrementalFormatCheck`, or tests fail. Run `./gradlew spotlessApply javaIncrementalFormatApply` and re-verify.
+- **Formatting Failures:** Never declare success if `spotlessCheck`, `javaIncrementalFormatCheck`, `checkstyleMain`/`checkstyleTest`, or tests fail. Run `./gradlew spotlessApply javaIncrementalFormatApply` and re-verify.
 
 ## Project Dependencies
 - **Common Module:** Modules using `Clock` or other core utilities (e.g., `load-testing`) need `implementation project(':common')` in their `build.gradle`.
@@ -101,8 +86,7 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **Diff Review:** Review the full branch diff before finalizing and revert formatting-only edits in unrelated files.
 - **Default Push Gate:** Unless overridden by a user-level rule or an explicit user directive to open/update a PR, stop at the local commit (`git commit`), report the SHA and `git status`, and ask before running `git push` (use `--force-with-lease` when force-pushing an amended branch). Never chain `git push` (or any remote transfer) with `git commit` via `&&`, `||`, or `;`—run every remote transfer as a standalone command.
 - **`gh` CLI:** Use `gh` for all GitHub operations. Never expose tokens or credentials in commands.
-- **Processing PR Feedback:** Fetch ALL review comments with paginated `gh api --paginate` calls across review comments, issue comments, and reviews (see `.agents/skills/pr-polisher/SKILL.md`). Address feedback surgically (report large scope expansions first), then re-run scoped build/tests per Build Strategy.
-- **PR Description Sync:** After pushing an amended commit, update the PR description (`gh pr edit`) if it mirrored the old commit message. Inspect `gh pr view --json body` first and preserve Reviewable footers (`<!-- Reviewable:start -->...<!-- Reviewable:end -->` and `This change is https://reviewable.io/reviews/...`). Never edit the remote PR description for local-only commits.
+- **PR Reviews & Feedback:** Use the `pr-review` skill (`.agents/skills/pr-review/SKILL.md`) when reading or responding to GitHub/Reviewable comments, syncing PR descriptions, or conducting code reviews.
 
 ## Pre-Commit Verification
 Before responding after any commit or amend, run the `pr-polisher` skill (`.agents/skills/pr-polisher/SKILL.md`): `python3 .agents/skills/pr-polisher/scripts/check_diff.py`, `./gradlew runPresubmits`, and scoped build/tests per Build Strategy. Fix errors, amend, and confirm `0` errors and a clean `git status`.

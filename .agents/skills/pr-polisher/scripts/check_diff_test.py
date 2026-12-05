@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import os
 import subprocess
 import sys
@@ -212,11 +213,9 @@ public final class FakeModule {
                 return "def456"
             raise AssertionError(f"Unexpected cmd: {cmd}")
 
-        with (
-            mock.patch.object(check_diff, "ref_exists", return_value=True),
-            mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd),
-        ):
-            self.assertEqual(check_diff.get_diff_base(), "abc123")
+        with mock.patch.object(check_diff, "ref_exists", return_value=True):
+            with mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd):
+                self.assertEqual(check_diff.get_diff_base(), "abc123")
 
     def test_get_diff_base_falls_back_to_local_master_when_remotes_fail(self):
         def fake_run_cmd(cmd):
@@ -228,11 +227,81 @@ public final class FakeModule {
                 return "head456"
             raise AssertionError(f"Unexpected cmd: {cmd}")
 
-        with (
-            mock.patch.object(check_diff, "ref_exists", return_value=True),
-            mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd),
-        ):
-            self.assertEqual(check_diff.get_diff_base(), "local123")
+        with mock.patch.object(check_diff, "ref_exists", return_value=True):
+            with mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd):
+                self.assertEqual(check_diff.get_diff_base(), "local123")
+
+    def test_find_protostuff_field_changes_catches_inline_annotations_and_superclasses(self):
+        diff = (
+            "+++ b/core/src/main/java/google/registry/model/domain/DomainBase.java\n"
+            "+  @Expose @Transient Set<String> newField;\n"
+            "+++ b/core/src/main/java/google/registry/model/domain/GracePeriodBase.java\n"
+            "+  @Column(name = \"extra\") String extraColumn;\n"
+            "+++ b/core/src/main/java/google/registry/model/EppResource.java\n"
+            "+  @Expose\n"
+            "+  private transient int cachedOnly;\n"
+            "+  private static final int CONSTANT = 1;\n"
+            "+  @Override public String toString() {\n"
+        )
+        self.assertEqual(
+            check_diff.find_protostuff_field_changes(diff),
+            [
+                "core/src/main/java/google/registry/model/domain/DomainBase.java",
+                "core/src/main/java/google/registry/model/domain/GracePeriodBase.java",
+            ],
+        )
+
+    def test_check_diff_anti_patterns_skips_java_comments_keeps_package_and_prints_full_fqn(self):
+        diff = (
+            "+++ b/core/src/main/java/google/registry/example/Foo.java\n"
+            "+  // Avoid Instant.now() and ZoneId.of(\"UTC\") here.\n"
+            "+  /* Javadoc: never call instant.toString() */\n"
+            "+  /* package */ void helper() {}\n"
+            "+  java.time.temporal.ChronoUnit unit;\n"
+        )
+        prev_errors = check_diff.errors_found
+        prev_warnings = check_diff.warnings_found
+        buf = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", buf):
+                check_diff.check_diff_anti_patterns(diff)
+            self.assertEqual(check_diff.errors_found, prev_errors + 1)
+            self.assertEqual(check_diff.warnings_found, prev_warnings + 1)
+            output = buf.getvalue()
+            self.assertIn("/* package */", output)
+            self.assertIn("java.time.temporal.ChronoUnit", output)
+            self.assertNotIn("un-injected clock", output)
+            self.assertNotIn("Instant.toString()", output)
+        finally:
+            check_diff.errors_found = prev_errors
+            check_diff.warnings_found = prev_warnings
+
+    def test_check_commit_message_reports_ok_even_with_prior_errors(self):
+        prev_errors = check_diff.errors_found
+        buf = io.StringIO()
+        try:
+            check_diff.errors_found = 1
+            with mock.patch.object(
+                check_diff,
+                "run_cmd",
+                return_value="Valid short subject\n\nBody explaining why.",
+            ):
+                with mock.patch("sys.stdout", buf):
+                    check_diff.check_commit_message()
+            self.assertIn("Commit message format looks good.", buf.getvalue())
+            self.assertEqual(check_diff.errors_found, 1)
+        finally:
+            check_diff.errors_found = prev_errors
+
+    def test_internal_leak_patterns_catch_configs_and_cl_and_allow_bug_refs(self):
+        def matches_any(text):
+            return any(p.search(text) for p, _ in check_diff.INTERNAL_LEAK_PATTERNS)
+
+        self.assertTrue(matches_any("//depot/" + "configs/users/foo/bar"))
+        self.assertTrue(matches_any("See " + "cl/" + "123456789 for details"))
+        self.assertTrue(matches_any("http://" + "cl/" + "987654321"))
+        self.assertFalse(matches_any("BUG=http://b/593117423"))
+        self.assertFalse(matches_any("https://example.com/" + "cl/" + "not-digits"))
 
 
 if __name__ == "__main__":

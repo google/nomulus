@@ -225,6 +225,22 @@ Reviewable infers blocking vs. non-blocking state from how a comment opens:
   genuine blockers. For security or logic fixes, explicitly require covering
   unit tests before approval.
 
+### Nomulus Review Calibration
+
+Avoid noisy or false-positive review findings on known Nomulus patterns:
+
+- **Shared Angular State:** Verify DOM, tab, or route mutual exclusivity before
+  flagging shared state (e.g., `isLoading`) across views or tabs.
+- **Nested Angular `@if`:** Do not ask authors to flatten nested
+  `@if (!cond) { @if (...) { ... } }` into `@if (cond) { } @else if (...)` with
+  a dummy empty block.
+- **Console Build & Screenshots:** Do not suggest over-engineered Gradle checks
+  (`JsonSlurper` `angular.json` parsing, `Copy`-to-`Sync` rewrites), and do not
+  block on `ConsoleScreenshotTest` golden updates that CI catches cleanly.
+- **JPQL Timestamp Ordering:** Do not request a trailing `domainName ASC`
+  tie-breaker when a JPQL query orders by `creationTime`, `deletionTime`, or
+  `modificationTime`.
+
 ### Submit a Single Batched Review
 
 Post all inline comments and the summary atomically via the Reviews API (choose
