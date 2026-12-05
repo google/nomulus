@@ -14,9 +14,11 @@
 # limitations under the License.
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_diff
@@ -199,6 +201,38 @@ public final class FakeModule {
                 self.assertEqual(check_diff.warnings_found, prev_warnings + 1)
             finally:
                 check_diff.warnings_found = prev_warnings
+
+    def test_get_diff_base_handles_shallow_or_unrelated_remote_refs(self):
+        def fake_run_cmd(cmd):
+            if cmd == "git merge-base HEAD refs/remotes/upstream/master":
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd == "git merge-base HEAD refs/remotes/origin/master":
+                return "abc123"
+            if cmd == "git rev-parse HEAD":
+                return "def456"
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.object(check_diff, "ref_exists", return_value=True),
+            mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            self.assertEqual(check_diff.get_diff_base(), "abc123")
+
+    def test_get_diff_base_falls_back_to_local_master_when_remotes_fail(self):
+        def fake_run_cmd(cmd):
+            if "refs/remotes/" in cmd:
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd == "git merge-base HEAD refs/heads/master":
+                return "local123"
+            if cmd == "git rev-parse HEAD":
+                return "head456"
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.object(check_diff, "ref_exists", return_value=True),
+            mock.patch.object(check_diff, "run_cmd", side_effect=fake_run_cmd),
+        ):
+            self.assertEqual(check_diff.get_diff_base(), "local123")
 
 
 if __name__ == "__main__":
