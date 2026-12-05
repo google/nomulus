@@ -43,12 +43,16 @@ JPA_ENTITY_PATTERN = re.compile(r'^\s*@(Entity|Embeddable|MappedSuperclass)\b', 
 # layouts breaks N/N+1 rolling upgrades unless @Tag or cache key prefixes migrate first.
 PROTOSTUFF_CACHED_FILES = frozenset((
     "core/src/main/java/google/registry/model/EppResource.java",
+    "core/src/main/java/google/registry/model/UpdateAutoTimestampEntity.java",
     "core/src/main/java/google/registry/model/domain/Domain.java",
     "core/src/main/java/google/registry/model/domain/DomainBase.java",
     "core/src/main/java/google/registry/model/domain/GracePeriod.java",
+    "core/src/main/java/google/registry/model/domain/GracePeriodBase.java",
     "core/src/main/java/google/registry/model/domain/secdns/DomainDsData.java",
+    "core/src/main/java/google/registry/model/domain/secdns/DomainDsDataBase.java",
     "core/src/main/java/google/registry/model/host/Host.java",
     "core/src/main/java/google/registry/model/host/HostBase.java",
+    "core/src/main/java/google/registry/model/transfer/BaseTransferObject.java",
     "core/src/main/java/google/registry/model/transfer/DomainTransferData.java",
 ))
 PROTOSTUFF_FIELD_PATTERN = re.compile(
@@ -100,8 +104,9 @@ PROVIDES_METHOD_PATTERN = re.compile(
 INTERNAL_LEAK_PATTERNS = (
     (re.compile(r'corp\.google\.com'), "internal corp hostname"),
     (re.compile(r'/google/src/'), "internal source path"),
-    (re.compile(r'//depot/google3'), "internal depot path"),
+    (re.compile(r'//depot/(?:google3|configs)'), "internal depot path"),
     (re.compile(r'(?:\bhttps?://|(?<![\w./-]))go/[A-Za-z0-9_-]'), "internal go/ shortlink"),
+    (re.compile(r'(?:\bhttps?://|(?<![\w./-]))cl/[0-9]+'), "internal cl/ shortlink"),
 )
 
 # Warn when both the last git fetch and upstream/master tip are older than this.
@@ -193,6 +198,7 @@ def check_single_commit():
 
 def check_commit_message():
     print("--- Checking Commit Message ---")
+    start_errors = errors_found
     try:
         msg = run_cmd("git log -1 --pretty=format:%B")
         lines = msg.split('\n')
@@ -212,7 +218,7 @@ def check_commit_message():
         if not has_body:
             log_error("Commit message must contain a comprehensive body detailing the 'what' and 'why'.")
 
-        if errors_found == 0:
+        if errors_found == start_errors:
             log_success("Commit message format looks good.")
     except Exception as e:
         log_error(f"Failed to check commit message: {e}")
@@ -348,13 +354,14 @@ def check_formatting():
         if os.path.exists("gjf.out"):
             os.remove("gjf.out")
 
-def check_diff_anti_patterns():
+def check_diff_anti_patterns(diff=None):
     print("\n--- Checking Code Anti-Patterns in Diff ---")
-    diff = run_cmd(f"git diff {get_diff_base()} -U0")
+    if diff is None:
+        diff = run_cmd(f"git diff {get_diff_base()} -U0")
     current_file = ""
 
     # Regex Patterns
-    fqn_pattern = re.compile(r'(?<!import\s)(java|google\.registry|com\.google|org)\.[a-z0-9.]+\.[A-Z][a-zA-Z0-9]+')
+    fqn_pattern = re.compile(r'(?<!import\s)(?:java|google\.registry|com\.google|org)\.[a-z0-9.]+\.[A-Z][a-zA-Z0-9]+')
     visibility_pattern = re.compile(r'/\*\s*package\s*\*/')
     utc_pattern = re.compile(r'ZoneId\.of\("UTC"\)')
     now_pattern = re.compile(r'(Instant\.now\(\)|OffsetDateTime\.now\(\)|System\.currentTimeMillis\(\))')
@@ -436,16 +443,20 @@ def check_diff_anti_patterns():
             if not current_file.endswith('.java'):
                 continue
 
+            # Package visibility (checked before skipping /* comment lines)
+            if visibility_pattern.search(code_line):
+                log_error(f"[{current_file}] Found '/* package */' modifier. Leave modifier blank instead.")
+
+            # Skip Java comment and Javadoc lines to avoid false positives on examples.
+            if stripped.startswith('//') or stripped.startswith('*') or stripped.startswith('/*'):
+                continue
+
             # FQN Check
             fqn_matches = fqn_pattern.findall(code_line)
             if fqn_matches:
                  # Skip if the match is exactly part of an import or package declaration
-                 if not code_line.strip().startswith('import') and not code_line.strip().startswith('package'):
+                 if not stripped.startswith('import') and not stripped.startswith('package'):
                      log_warning(f"[{current_file}] Potential Fully-Qualified Name found: {fqn_matches}. Use imports instead.")
-
-            # Package visibility
-            if visibility_pattern.search(code_line):
-                log_error(f"[{current_file}] Found '/* package */' modifier. Leave modifier blank instead.")
 
             # Time zones
             if utc_pattern.search(code_line):
@@ -574,17 +585,49 @@ def is_jpa_entity(path):
         # Deleted files cannot be inspected.
         return False
 
-def check_protostuff_cached_entities():
-    print("\n--- Checking Protostuff-Cached Entities (Valkey Compatibility) ---")
-    diff = run_cmd(f"git diff {get_diff_base()} -U0")
+def strip_leading_java_annotations(code_line):
+    """Strips leading inline @Annotation(...) tokens while preserving indentation."""
+    indent_len = len(code_line) - len(code_line.lstrip(' '))
+    prefix = code_line[:indent_len]
+    rest = code_line[indent_len:]
+    i = 0
+    n = len(rest)
+    while i < n and rest[i] == '@':
+        i += 1
+        while i < n and (rest[i].isalnum() or rest[i] in '._'):
+            i += 1
+        while i < n and rest[i] in ' \t':
+            i += 1
+        if i < n and rest[i] == '(':
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                ch = rest[i]
+                if ch == '"':
+                    i += 1
+                    while i < n and rest[i] != '"':
+                        if rest[i] == '\\':
+                            i += 1
+                        i += 1
+                elif ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                i += 1
+        while i < n and rest[i] in ' \t':
+            i += 1
+    return prefix + rest[i:]
+
+def find_protostuff_field_changes(diff):
     current_file = ""
-    flagged_files = set()
+    flagged_files = []
+    seen = set()
 
     for line in diff.split('\n'):
         if line.startswith('+++ '):
             current_file = line[6:] if line.startswith('+++ b/') else ""
             continue
-        if current_file not in PROTOSTUFF_CACHED_FILES or current_file in flagged_files:
+        if current_file not in PROTOSTUFF_CACHED_FILES or current_file in seen:
             continue
         if (line.startswith('+') and not line.startswith('+++')) or (
             line.startswith('-') and not line.startswith('---')
@@ -593,18 +636,29 @@ def check_protostuff_cached_entities():
             stripped = code_line.strip()
             if (not stripped or stripped.startswith('//')
                     or stripped.startswith('*')
-                    or stripped.startswith('/*')
-                    or stripped.startswith('@')):
+                    or stripped.startswith('/*')):
                 continue
-            if (not PROTOSTUFF_SKIP_MODIFIER_PATTERN.search(code_line)
-                    and PROTOSTUFF_FIELD_PATTERN.match(code_line)
-                    and '(' not in code_line.split('=')[0]):
-                flagged_files.add(current_file)
-                log_warning(
-                    f"[{current_file}] Modified a potential non-transient field on a Valkey"
-                    " Protostuff-cached entity (no @Tag annotations). Adding, removing, reordering,"
-                    " or retyping fields breaks N/N+1 rolling upgrades in SimplifiedJedisClient;"
-                    " never persist static state columns on time-projected Domain/Host entities.")
+            normalized = strip_leading_java_annotations(code_line)
+            if not normalized.strip():
+                continue
+            if (not PROTOSTUFF_SKIP_MODIFIER_PATTERN.search(normalized)
+                    and PROTOSTUFF_FIELD_PATTERN.match(normalized)
+                    and '(' not in normalized.split('=')[0]):
+                seen.add(current_file)
+                flagged_files.append(current_file)
+    return flagged_files
+
+def check_protostuff_cached_entities():
+    print("\n--- Checking Protostuff-Cached Entities (Valkey Compatibility) ---")
+    diff = run_cmd(f"git diff {get_diff_base()} -U0")
+    flagged_files = find_protostuff_field_changes(diff)
+
+    for current_file in flagged_files:
+        log_warning(
+            f"[{current_file}] Modified a potential non-transient field on a Valkey"
+            " Protostuff-cached entity (no @Tag annotations). Adding, removing, reordering,"
+            " or retyping fields breaks N/N+1 rolling upgrades in SimplifiedJedisClient;"
+            " never persist static state columns on time-projected Domain/Host entities.")
 
     if not flagged_files:
         log_success("No non-transient field changes detected on Protostuff-cached entities.")

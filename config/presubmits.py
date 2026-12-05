@@ -307,6 +307,15 @@ def verify_release_scripts():
   return result.returncode != 0
 
 
+def verify_agent_scripts():
+  """Runs unit tests for repository agent skill scripts."""
+  result = subprocess.run(
+      [sys.executable, '.agents/skills/pr-polisher/scripts/check_diff_test.py'],
+      check=False,
+  )
+  return result.returncode != 0
+
+
 def get_files():
   for root, dirnames, filenames in os.walk("."):
     for filename in filenames:
@@ -330,6 +339,7 @@ if __name__ == "__main__":
   # when we put it here it fails fast before all of the tests are run.
   failed |= verify_flyway_index()
   failed |= verify_release_scripts()
+  failed |= verify_agent_scripts()
 
   if failed:
     sys.exit(1)
