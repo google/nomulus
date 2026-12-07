@@ -303,6 +303,60 @@ public final class FakeModule {
         self.assertFalse(matches_any("BUG=http://b/593117423"))
         self.assertFalse(matches_any("https://example.com/" + "cl/" + "not-digits"))
 
+    def test_check_diff_anti_patterns_warns_on_console_bloat_and_double_casts(self):
+        below_html = "+<div>ok</div>\n" * (check_diff.CONSOLE_HTML_ADDED_LINES_WARNING - 1)
+        at_html = "+<div>row</div>\n" * check_diff.CONSOLE_HTML_ADDED_LINES_WARNING
+        below_spec = "+it('x', () => {});\n" * (check_diff.CONSOLE_SPEC_ADDED_LINES_WARNING - 1)
+        at_spec = (
+            "+// comment with as unknown as ignored\n"
+            "+const a = null as unknown as string;\n"
+            "+const b = null as unknown as number;\n"
+            + "+it('y', () => {});\n" * (check_diff.CONSOLE_SPEC_ADDED_LINES_WARNING - 3)
+        )
+        diff = (
+            "+++ b/console-webapp/src/app/small.component.html\n"
+            + below_html
+            + "+++ b/console-webapp/src/app/big.component.html\n"
+            + at_html
+            + "+++ b/console-webapp/src/app/small.component.spec.ts\n"
+            + below_spec
+            + "+++ b/console-webapp/src/app/big.component.spec.ts\n"
+            + at_spec
+        )
+        prev_errors = check_diff.errors_found
+        prev_warnings = check_diff.warnings_found
+        buf = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", buf):
+                check_diff.check_diff_anti_patterns(diff)
+            self.assertEqual(check_diff.errors_found, prev_errors)
+            self.assertEqual(check_diff.warnings_found, prev_warnings + 3)
+            output = buf.getvalue()
+            self.assertIn("[console-webapp/src/app/big.component.html]", output)
+            self.assertNotIn("[console-webapp/src/app/small.component.html]", output)
+            self.assertIn("Added 250 lines to a single Vitest spec", output)
+            self.assertNotIn("[console-webapp/src/app/small.component.spec.ts]", output)
+            self.assertIn("Found 2 'as unknown as' cast(s)", output)
+        finally:
+            check_diff.errors_found = prev_errors
+            check_diff.warnings_found = prev_warnings
+
+    def test_check_missing_tests_warns_on_console_ts_without_spec(self):
+        prev_warnings = check_diff.warnings_found
+        buf = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", buf):
+                check_diff.check_missing_tests(["console-webapp/src/app/foo.component.ts"])
+                self.assertEqual(check_diff.warnings_found, prev_warnings + 1)
+                check_diff.check_missing_tests([
+                    "console-webapp/src/app/foo.component.ts",
+                    "console-webapp/src/app/foo.component.spec.ts",
+                ])
+                self.assertEqual(check_diff.warnings_found, prev_warnings + 1)
+            self.assertIn("Vitest specs (.spec.ts)", buf.getvalue())
+        finally:
+            check_diff.warnings_found = prev_warnings
+
 
 if __name__ == "__main__":
     unittest.main()

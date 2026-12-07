@@ -20,7 +20,7 @@ Do not ask for permission. Do not wait for the user to remind you. Run the full 
 ## Workflow Execution Steps
 
 1. **Sync, Rebase, and Run the Automated Analysis Script**
-   First, fetch the latest `upstream/master` (`git fetch upstream master`) and rebase onto it (`git rebase upstream/master`) whenever creating or updating a PR branch—including in-flight code reviews—so the PR merges cleanly onto `master`. Then execute the packaged Python diff-checker script from the repository root. This script automatically checks commit messages, working tree status, `package-lock.json` modifications, copyright years on new files, missing tests across all tested modules, the 2-PR database schema split (Flyway scripts must not ship with Java or `db-schema.sql.generated` changes), Valkey Protostuff-cached entity field edits, GKE `requests.memory` sizing against `-XX:MaxRAMPercentage`, single-read `ServletInputStream` dual-injection hazards, state-machine anti-patterns (`TimedTransitionProperty.fromValueMap`, ordinal `Enum.compareTo`, Angular `setTimeout`/`GlobalLoaderService`/multi-boolean state flags), internal-only links or paths leaking into this public repository, whether the branch is rebased onto `upstream/master` and `FETCH_HEAD` freshness, and a litany of anti-patterns using regex (e.g., fully-qualified names, incorrect clock injections, generic exception catching).
+   First, fetch the latest `upstream/master` (`git fetch upstream master`) and rebase onto it (`git rebase upstream/master`) whenever creating or updating a PR branch—including in-flight code reviews—so the PR merges cleanly onto `master`. Then execute the packaged Python diff-checker script from the repository root. This script automatically checks commit messages, working tree status, `package-lock.json` modifications, copyright years on new files, missing tests across Java modules and `console-webapp`, the 2-PR database schema split (Flyway scripts must not ship with Java or `db-schema.sql.generated` changes), Valkey Protostuff-cached entity field edits, GKE `requests.memory` sizing against `-XX:MaxRAMPercentage`, single-read `ServletInputStream` dual-injection hazards, state-machine anti-patterns (`TimedTransitionProperty.fromValueMap`, ordinal `Enum.compareTo`, Angular `setTimeout`/`GlobalLoaderService`/multi-boolean state flags), `console-webapp` template/spec diff bloat and `as unknown as` casts, internal-only links or paths leaking into this public repository, whether the branch is rebased onto `upstream/master` and `FETCH_HEAD` freshness, and a litany of anti-patterns using regex (e.g., fully-qualified names, incorrect clock injections, generic exception catching).
 
    ```bash
    python3 .agents/skills/pr-polisher/scripts/check_diff.py
@@ -42,6 +42,11 @@ Do not ask for permission. Do not wait for the user to remind you. Run the full 
    ./gradlew :core:compileJava :core:compileTestJava :core:checkstyleMain :core:checkstyleTest
    # Run standard test suite if modifying core (add -x :console-webapp:buildConsoleWebapp if running :core:test)
    ./gradlew :core:standardTest
+
+   # When modifying console-webapp/, also verify lint, formatting, and Vitest specs
+   npm --prefix console-webapp run lint
+   npm --prefix console-webapp run prettify:check
+   npm --prefix console-webapp test
    ```
 
 4. **Verify PR Scope and Extraneous Files (Line-by-Line Inspection)**
@@ -50,8 +55,10 @@ Do not ask for permission. Do not wait for the user to remind you. Run the full 
    * **Accidental files:** Test output files, temp scripts, plan files (e.g., `codebase_review_plan.md`), scratchpads, or anything else generated during your workflow that shouldn't be committed.
    * **Unintended side effects:** Changes to configuration files like `package-lock.json` unless explicitly required.
 
+   Note: keeping a PR scoped applies to *unrelated* files—within files you already modify, unify identical types/helpers and extract repeated template blocks instead of copy-pasting parallel code (see `console-webapp/AGENTS.md` for frontend reuse guidance).
+
 5. **Verify Test Coverage Additions (Line-by-Line Inspection)**
-   While looking at all the diffs, thoroughly check every single line to determine if any test changes or additions are necessary. If you have modified existing logic, added new branches, added a null check, or added new public methods, you MUST manually verify that the corresponding `Test.java` file covers these changes. If the test file or specific test cases do not exist, you must create them. A code review is not thorough if it only checks for compilation.
+   While looking at all the diffs, thoroughly check every single line to determine if any test changes or additions are necessary. If you have modified existing logic, added new branches, added a null check, or added new public methods, you MUST manually verify that the corresponding `*Test.java` or `*.spec.ts` file covers these changes. Prefer parameterized cases (`it.each` / helpers) over copy-pasting long setup blocks. If the test file or specific test cases do not exist, you must create them. A code review is not thorough if it only checks for compilation.
 
 6. **Verify Commit Description Accuracy**
    Re-read your commit message (`git log -1 --pretty=format:%B`). Compare it directly against the actual diff (`git diff HEAD^`) to verify that it completely and accurately describes ONLY the changes present in the commit.

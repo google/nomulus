@@ -87,8 +87,9 @@ gh api graphql --paginate \
    ```
 
 2. **Apply surgical fixes and tests:** Address each valid comment with covering
-   unit tests. If a comment expands scope materially, pause and report it to
-   the user instead of implementing it unprompted.
+   unit tests. If a comment expands scope materially (for example, unrelated
+   pre-existing hardening), suggest tracking it in a follow-up bug (`b/<id>`)
+   and pause to report it to the user instead of implementing it unprompted.
 3. **Amend the single PR commit:** Revert any accidental
    `console-webapp/package-lock.json` edits unless NPM dependencies changed,
    then amend the branch's single commit (`git commit --amend`, subject `<= 50`
@@ -240,6 +241,13 @@ Avoid noisy or false-positive review findings on known Nomulus patterns:
 - **JPQL Timestamp Ordering:** Do not request a trailing `domainName ASC`
   tie-breaker when a JPQL query orders by `creationTime`, `deletionTime`, or
   `modificationTime`.
+- **Template & Helper Reuse:** Watch for copy-pasted Angular template blocks,
+  parallel duplicate types or methods in touched files, and oversized DOM-heavy
+  specs; recommend extracting a standalone component or `it.each` helper when
+  repetition multiplies.
+- **Scope Discipline:** Route unrelated pre-existing cleanup or hardening
+  findings to follow-up bugs (`b/<id>`) rather than expanding an in-flight
+  feature PR with orthogonal changes.
 
 ### Submit a Single Batched Review
 
