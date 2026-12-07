@@ -14,9 +14,7 @@
 
 package google.registry.bsa.persistence;
 
-import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static google.registry.bsa.BsaStringUtils.DOMAIN_SPLITTER;
 import static google.registry.bsa.BsaTransactions.bsaQuery;
 import static google.registry.bsa.persistence.BsaTld.getActivatedBsaTldNames;
 import static google.registry.model.tld.Tld.isEnrolledWithBsa;
@@ -30,9 +28,7 @@ import google.registry.bsa.api.UnblockableDomain;
 import google.registry.model.tld.Tld;
 import google.registry.model.tld.Tld.TldType;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /** Helpers for querying BSA JPA entities. */
@@ -126,24 +122,6 @@ public final class Queries {
                     .setParameter("tld", lastRead.map(d -> d.tld).orElse(""))
                     .setMaxResults(batchSize)
                     .getResultList()));
-  }
-
-  static ImmutableSet<String> queryUnblockablesByNames(ImmutableSet<String> domains) {
-    String labelTldParis =
-        domains.stream()
-            .map(
-                domain -> {
-                  List<String> parts = DOMAIN_SPLITTER.splitToList(domain);
-                  verify(parts.size() == 2, "Invalid domain name %s", domain);
-                  return String.format("('%s','%s')", parts.get(0), parts.get(1));
-                })
-            .collect(Collectors.joining(","));
-    String sql =
-        String.format(
-            "SELECT CONCAT(d.label, '.', d.tld) FROM \"BsaUnblockableDomain\" d "
-                + "WHERE (d.label, d.tld) IN (%s)",
-            labelTldParis);
-    return ImmutableSet.copyOf(tm().getEntityManager().createNativeQuery(sql).getResultList());
   }
 
   static ImmutableSet<String> queryNewlyCreatedDomains(
