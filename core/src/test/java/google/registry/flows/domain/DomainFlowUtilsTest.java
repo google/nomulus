@@ -310,5 +310,15 @@ class DomainFlowUtilsTest extends ResourceFlowTestCase<DomainInfoFlow, Domain> {
             .setDeletionTime(START_TIME)
             .build();
     assertThat(wasDeletedDuringAddGracePeriod(domainAfter, tld)).isFalse();
+    assertThat(
+            wasDeletedDuringAddGracePeriod(
+                START_TIME.minus(tld.getAddGracePeriodLength()), START_TIME, tld))
+        .isTrue();
+    assertThat(
+            wasDeletedDuringAddGracePeriod(
+                START_TIME.minus(tld.getAddGracePeriodLength()).minusMillis(1), START_TIME, tld))
+        .isFalse();
+    assertThat(wasDeletedDuringAddGracePeriod(null, START_TIME, tld)).isFalse();
+    assertThat(wasDeletedDuringAddGracePeriod(START_TIME, null, tld)).isFalse();
   }
 }
