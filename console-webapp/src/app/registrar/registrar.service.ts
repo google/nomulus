@@ -25,7 +25,7 @@ import {
   GlobalLoaderService,
 } from '../shared/services/globalLoader.service';
 
-export interface IpAllowListItem {
+export interface StringListItem {
   value: string;
 }
 
@@ -41,13 +41,22 @@ export interface SecuritySettingsBackendModel {
   clientCertificate?: string;
   failoverClientCertificate?: string;
   ipAddressAllowList?: Array<string>;
+  allowedEppClientCertificateHostnames?: Array<string>;
+  revokedClientCertificateHashes?: Array<string>;
   // TODO: @ptkach At some point we want to add a back-end support for this
   eppPasswordLastUpdated?: string;
 }
 
 export interface SecuritySettings
-  extends Omit<SecuritySettingsBackendModel, 'ipAddressAllowList'> {
-  ipAddressAllowList?: Array<IpAllowListItem>;
+  extends Omit<
+    SecuritySettingsBackendModel,
+    | 'ipAddressAllowList'
+    | 'allowedEppClientCertificateHostnames'
+    | 'revokedClientCertificateHashes'
+  > {
+  ipAddressAllowList?: Array<StringListItem>;
+  allowedEppClientCertificateHostnames?: Array<StringListItem>;
+  revokedClientCertificateHashes?: Array<StringListItem>;
 }
 
 export interface RdapRegistrarFields {

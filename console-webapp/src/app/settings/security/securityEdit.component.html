@@ -3,6 +3,17 @@
   cdkTrapFocus
   [cdkTrapFocusAutoCapture]="true"
 >
+  <p>
+    <button
+      mat-icon-button
+      aria-label="Back to security settings"
+      [disabled]="isUpdating()"
+      (click)="goBack()"
+      type="button"
+    >
+      <mat-icon>arrow_back</mat-icon>
+    </button>
+  </p>
   <h1>IP Allowlist</h1>
   <p>
     Restrict access to EPP production servers to the following IP/IPv6
@@ -10,7 +21,7 @@
   </p>
   <form (ngSubmit)="save()">
     @for (ip of dataSource().ipAddressAllowList; track ip) {
-    <div class="settings-security__edit-ip">
+    <div class="settings-security__edit-list-item">
       <mat-form-field appearance="outline">
         <input
           matInput
@@ -24,8 +35,10 @@
         matSuffix
         mat-icon-button
         class="console-app__removeIp"
-        [attr.aria-label]="'Remove IP entry ' + ip.value"
-        (click)="removeIpEntry(ip)"
+        [attr.aria-label]="
+          ip.value ? 'Remove IP entry ' + ip.value : 'Remove empty IP entry'
+        "
+        (click)="removeEntry('ipAddressAllowList', ip)"
         [disabled]="isUpdating()"
         type="button"
       >
@@ -37,7 +50,7 @@
       mat-button
       [disabled]="isUpdating()"
       color="primary"
-      (click)="createIpEntry()"
+      (click)="addEntry('ipAddressAllowList')"
       aria-label="Add new IP address"
       type="button"
     >
@@ -65,10 +78,140 @@
         [ngModelOptions]="{ standalone: true }"
       ></textarea>
     </mat-form-field>
+
+    @if (securityService.allowEppClientCertHostnameAuth()) {
+    <h1>Allowed EPP Client Certificate Hostnames</h1>
+    <p>
+      Allow EPP logins with a certificate issued by a publicly trusted CA whose
+      Subject Alternative Name (SAN) dNSName matches one of these exact
+      hostnames (no wildcards; Subject CN is ignored; up to
+      {{ maxCertListEntries }} entries). Once configured, at least one hostname
+      must remain.
+    </p>
+    @for ( hostname of dataSource().allowedEppClientCertificateHostnames; track
+    hostname ) {
+    <div class="settings-security__edit-list-item">
+      <mat-form-field appearance="outline">
+        <input
+          class="console-app__allowedHostnameValue"
+          matInput
+          [disabled]="isUpdating()"
+          type="text"
+          aria-label="Allowed EPP client certificate hostname"
+          placeholder="epp.registrar.example"
+          [(ngModel)]="hostname.value"
+          [ngModelOptions]="{ standalone: true }"
+          (keydown.enter)="$event.preventDefault()"
+        />
+      </mat-form-field>
+      <button
+        mat-icon-button
+        class="console-app__removeHostname"
+        [attr.aria-label]="
+          hostname.value
+            ? 'Remove hostname entry ' + hostname.value
+            : 'Remove empty hostname entry'
+        "
+        (click)="removeEntry('allowedEppClientCertificateHostnames', hostname)"
+        [disabled]="isUpdating()"
+        type="button"
+      >
+        <mat-icon>close</mat-icon>
+      </button>
+    </div>
+    }
+    <div class="settings-security__edit-add-row">
+      <button
+        mat-button
+        [disabled]="
+          isUpdating() ||
+          (dataSource().allowedEppClientCertificateHostnames?.length ?? 0) >=
+            maxCertListEntries
+        "
+        color="primary"
+        (click)="addEntry('allowedEppClientCertificateHostnames')"
+        aria-label="Add new allowed certificate hostname"
+        type="button"
+      >
+        + Add Hostname
+      </button>
+      <span class="settings-security__edit-entry-count"
+        >{{ dataSource().allowedEppClientCertificateHostnames?.length ?? 0 }} /
+        {{ maxCertListEntries }}</span
+      >
+    </div>
+
+    <h1>Revoked Client Certificate Hashes</h1>
+    <p>
+      Standard Base64-encoded SHA-256 hashes (without "=" padding) of
+      DER-encoded X.509 leaf client certificates to reject at EPP login,
+      regardless of hostname or pinned fingerprint (up to
+      {{ maxCertListEntries }} entries).
+    </p>
+    <p class="settings-security__edit-code-label">
+      Compute from a single leaf PEM file (not a multi-cert chain):
+    </p>
+    <pre
+      class="settings-security__edit-code"
+    ><code>openssl x509 -in leaf.pem -noout && openssl x509 -in leaf.pem \
+  -outform DER | openssl dgst -sha256 -binary | openssl base64 | tr -d '='</code></pre>
+    @for (hash of dataSource().revokedClientCertificateHashes; track hash) {
+    <div class="settings-security__edit-list-item">
+      <mat-form-field appearance="outline">
+        <input
+          class="console-app__revokedHashValue"
+          matInput
+          [disabled]="isUpdating()"
+          type="text"
+          aria-label="Revoked client certificate hash"
+          placeholder="Standard Base64 SHA-256 hash of DER certificate"
+          [(ngModel)]="hash.value"
+          [ngModelOptions]="{ standalone: true }"
+          (keydown.enter)="$event.preventDefault()"
+        />
+      </mat-form-field>
+      <button
+        mat-icon-button
+        class="console-app__removeRevokedHash"
+        [attr.aria-label]="
+          hash.value
+            ? 'Remove revoked certificate hash ' + hash.value
+            : 'Remove empty revoked certificate hash'
+        "
+        (click)="removeEntry('revokedClientCertificateHashes', hash)"
+        [disabled]="isUpdating()"
+        type="button"
+      >
+        <mat-icon>close</mat-icon>
+      </button>
+    </div>
+    }
+    <div class="settings-security__edit-add-row">
+      <button
+        mat-button
+        [disabled]="
+          isUpdating() ||
+          (dataSource().revokedClientCertificateHashes?.length ?? 0) >=
+            maxCertListEntries
+        "
+        color="primary"
+        (click)="addEntry('revokedClientCertificateHashes')"
+        aria-label="Add new revoked certificate hash"
+        type="button"
+      >
+        + Add Revoked Certificate Hash
+      </button>
+      <span class="settings-security__edit-entry-count"
+        >{{ dataSource().revokedClientCertificateHashes?.length ?? 0 }} /
+        {{ maxCertListEntries }}</span
+      >
+    </div>
+    }
+
     <button
       mat-flat-button
       color="primary"
-      [disabled]="isUpdating()"
+      [disabled]="isUpdating() || !registrarService.registrar()"
       aria-label="Save security settings"
       type="submit"
       class="settings-security__edit-save"
