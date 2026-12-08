@@ -29,7 +29,6 @@ import static google.registry.networking.handler.SslServerInitializer.CLIENT_CER
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_HOSTNAMES_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_PROMISE_KEY;
 import static google.registry.networking.handler.SslServerInitializer.formatFailureReasonForLog;
-import static google.registry.networking.handler.SslServerInitializer.formatHostnamesForLog;
 import static google.registry.util.DateTimeUtils.minusDays;
 import static google.registry.util.DateTimeUtils.plusDays;
 import static google.registry.util.X509Utils.getCertificateHash;
@@ -79,7 +78,6 @@ import java.util.function.Supplier;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
@@ -1256,23 +1254,6 @@ class SslServerInitializerTest {
                 Suppliers.ofInstance(sharedServerSsc.key()),
                 Suppliers.ofInstance(ImmutableList.of(sharedServerSsc.cert())),
                 Optional.empty()));
-  }
-
-  @Test
-  void testFormatHostnamesForLog_boundsOutput() {
-    assertThrows(NullPointerException.class, () -> formatHostnamesForLog(null));
-    assertThat(formatHostnamesForLog(ImmutableList.of())).isEqualTo("[]");
-    ImmutableList<String> tenHosts =
-        IntStream.range(0, 10).mapToObj(i -> "h" + i + ".example.tld").collect(toImmutableList());
-    assertThat(formatHostnamesForLog(tenHosts)).isEqualTo(tenHosts.toString());
-
-    ImmutableList<String> elevenHosts =
-        IntStream.range(0, 11).mapToObj(i -> "h" + i + ".example.tld").collect(toImmutableList());
-    assertThat(formatHostnamesForLog(elevenHosts))
-        .isEqualTo(
-            "[h0.example.tld, h1.example.tld, h2.example.tld, h3.example.tld, h4.example.tld,"
-                + " h5.example.tld, h6.example.tld, h7.example.tld, h8.example.tld,"
-                + " h9.example.tld, ... (11 total)]");
   }
 
   @Test

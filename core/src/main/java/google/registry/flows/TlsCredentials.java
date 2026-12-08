@@ -15,11 +15,19 @@
 package google.registry.flows;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Strings.emptyToNull;
+import static google.registry.flows.certs.ClientCertificateHostnameAuthUtils.findFirstMatchingHostname;
+import static google.registry.flows.certs.ClientCertificateHostnameAuthUtils.isHostnameAuthEnabled;
 import static google.registry.request.RequestParameters.extractOptionalHeader;
+import static google.registry.util.X509Utils.formatHostnamesForLog;
+import static google.registry.util.X509Utils.isValidCertificateHash;
+import static google.registry.util.X509Utils.parseHostnamesHeader;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
 import com.google.common.net.HostAndPort;
 import com.google.common.net.InetAddresses;
@@ -31,13 +39,16 @@ import google.registry.flows.certs.CertificateChecker;
 import google.registry.flows.certs.CertificateChecker.InsecureCertificateException;
 import google.registry.model.registrar.Registrar;
 import google.registry.request.Header;
+import google.registry.request.HttpException.BadRequestException;
 import google.registry.util.CidrAddressBlock;
+import google.registry.util.Clock;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.RegistryEnvironment;
 import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.InetAddress;
 import java.security.MessageDigest;
+import java.util.Enumeration;
 import java.util.Optional;
 
 /**
@@ -47,8 +58,16 @@ import java.util.Optional;
  *
  * <dl>
  *   <dt>X-SSL-Certificate
- *   <dd>This field should contain a base64 encoded digest of the client's TLS certificate. It is
- *       used only if the validation of the full certificate fails.
+ *   <dd>This field should contain an unpadded base64-encoded SHA-256 digest of the client's TLS
+ *       certificate. It is always required for certificate revocation checks as well as
+ *       pinned-fingerprint authentication and fallback; duplicate headers fail closed.
+ *   <dt>X-SSL-Certificate-Chain-Validated
+ *   <dd>{@code "true"} if the proxy or EPP server validated the client certificate chain against
+ *       publicly trusted root CAs; any other value, absence, or duplicate header is treated as
+ *       {@code false}.
+ *   <dt>X-SSL-Certificate-Hostnames
+ *   <dd>Comma-separated DNS hostnames extracted from the client certificate's SAN {@code dNSName}
+ *       entries when chain validation succeeded; absence or duplicate headers are treated as empty.
  *   <dt>X-Forwarded-For
  *   <dd>This field should contain the host and port of the connecting client. It is validated
  *       during an EPP login command against an IP allow list that is transmitted out of band.
@@ -58,21 +77,47 @@ public class TlsCredentials implements TransportCredentials {
 
   private static final FluentLogger logger = FluentLogger.forEnclosingClass();
 
+  // Long enough to log a 43-char base64 or 64-char hex digest with context while bounding
+  // malformed X-SSL-Certificate headers.
+  private static final int MAX_LOGGED_HASH_LENGTH = 128;
+
+  private enum HostnameFailureReason {
+    UNTRUSTED_CHAIN("untrusted certificate chain"),
+    HOSTNAME_MISMATCH("no matching allowed hostname");
+
+    final String logReason;
+
+    HostnameFailureReason(String logReason) {
+      this.logReason = logReason;
+    }
+  }
+
   private final boolean requireSslCertificates;
   private final Optional<String> clientCertificateHash;
+  private final boolean clientCertificateChainValidated;
+  private final ImmutableSet<String> clientCertificateHostnames;
   private final Optional<InetAddress> clientInetAddr;
   private final CertificateChecker certificateChecker;
+  private final Clock clock;
 
   @Inject
   public TlsCredentials(
       @Config("requireSslCertificates") boolean requireSslCertificates,
       @Header(ProxyHttpHeaders.CERTIFICATE_HASH) Optional<String> clientCertificateHash,
+      @Header(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED) boolean clientCertificateChainValidated,
+      @Header(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)
+          ImmutableSet<String> clientCertificateHostnames,
       Optional<InetAddress> clientInetAddr,
-      CertificateChecker certificateChecker) {
+      CertificateChecker certificateChecker,
+      Clock clock) {
     this.requireSslCertificates = requireSslCertificates;
     this.clientCertificateHash = clientCertificateHash;
+    this.clientCertificateChainValidated = clientCertificateChainValidated;
+    this.clientCertificateHostnames =
+        checkNotNull(clientCertificateHostnames, "clientCertificateHostnames");
     this.clientInetAddr = clientInetAddr;
     this.certificateChecker = certificateChecker;
+    this.clock = checkNotNull(clock, "clock");
   }
 
   static InetAddress parseInetAddress(String asciiAddr) {
@@ -86,7 +131,7 @@ public class TlsCredentials implements TransportCredentials {
   @Override
   public void validate(Registrar registrar, String password) throws AuthenticationErrorException {
     validateIp(registrar);
-    validateCertificateHash(registrar);
+    validateCertificate(registrar);
     validatePassword(registrar, password);
   }
 
@@ -128,43 +173,121 @@ public class TlsCredentials implements TransportCredentials {
   }
 
   @VisibleForTesting
-  void validateCertificateHash(Registrar registrar) throws AuthenticationErrorException {
-    if (registrar.getClientCertificateHash().isEmpty()
-        && registrar.getFailoverClientCertificateHash().isEmpty()) {
+  void validateCertificate(Registrar registrar) throws AuthenticationErrorException {
+    // 1. Always reject revoked client certificates regardless of auth mechanism or config.
+    validatePresentedCertificateNotRevoked(registrar);
+
+    boolean hostnameAuthEnabled = isHostnameAuthEnabled(registrar, clock.now());
+    boolean hasPinnedCert = hasPinnedCertificate(registrar);
+    if (!hostnameAuthEnabled && !hasPinnedCert) {
       if (requireSslCertificates) {
         throw new RegistrarCertificateNotConfiguredException();
       } else {
-        // If the environment is configured to allow missing SSL certificate hashes and this hash is
-        // missing, then bypass the certificate hash checks.
+        // If the environment is configured to allow missing SSL certificates and none is
+        // configured, then bypass the certificate checks.
         return;
       }
     }
-    // Check that the request included the certificate hash
-    if (clientCertificateHash.isEmpty()) {
+
+    // Check that the request included a non-blank certificate hash before attempting either
+    // mechanism so an omitted or blank hash header can never bypass the revocation check above.
+    if (clientCertificateHash.isEmpty() || clientCertificateHash.get().isBlank()) {
       logger.atInfo().log(
           "Request from registrar %s did not include X-SSL-Certificate.",
           registrar.getRegistrarId());
       throw new MissingRegistrarCertificateException();
     }
-    // Check if the certificate hash is equal to the one on file for the registrar.
-    byte[] certBytes = clientCertificateHash.get().getBytes(UTF_8);
-    if (!MessageDigest.isEqual(
+    String presentedHash = clientCertificateHash.get();
+
+    // 2. Try hostname-based certificate authentication when enabled for this registrar.
+    Optional<HostnameFailureReason> hostnameFailure = Optional.empty();
+    if (hostnameAuthEnabled) {
+      if (!isValidCertificateHash(presentedHash)) {
+        logger.atWarning().log(
+            "Invalid client certificate hash (%s) for %s.",
+            sanitizeForLog(presentedHash), registrar.getRegistrarId());
+        throw new BadRegistrarCertificateException();
+      }
+      if (!clientCertificateChainValidated) {
+        hostnameFailure = Optional.of(HostnameFailureReason.UNTRUSTED_CHAIN);
+      } else if (findFirstMatchingHostname(
+              clientCertificateHostnames, registrar.getAllowedEppClientCertificateHostnames())
+          .isEmpty()) {
+        hostnameFailure = Optional.of(HostnameFailureReason.HOSTNAME_MISMATCH);
+      } else {
+        return;
+      }
+    }
+
+    // 3. Try pinned certificate fingerprint authentication (primary when hostname auth is disabled,
+    // or Stage 1/2 fallback when hostname auth failed).
+    if (hasPinnedCert && matchesPinnedCertificateHash(registrar, presentedHash)) {
+      validateMatchedPinnedCertificate(registrar);
+      hostnameFailure.ifPresent(
+          reason ->
+              logger.atWarning().log(
+                  "Client certificate for registrar %s fell back to pinned fingerprint (%s;"
+                      + " hash=%s, hostnames=%s).",
+                  registrar.getRegistrarId(),
+                  reason.logReason,
+                  presentedHash,
+                  formatHostnamesForLog(clientCertificateHostnames)));
+      return;
+    }
+
+    // 4. Both applicable checks failed; log once and throw the most specific error.
+    if (hostnameFailure.isPresent()) {
+      HostnameFailureReason reason = hostnameFailure.get();
+      logger.atWarning().log(
+          "Client certificate hostname authentication failed for %s (%s; hash=%s, hostnames=%s).",
+          registrar.getRegistrarId(),
+          reason.logReason,
+          presentedHash,
+          formatHostnamesForLog(clientCertificateHostnames));
+      throw switch (reason) {
+        case UNTRUSTED_CHAIN -> new UntrustedRegistrarCertificateException();
+        case HOSTNAME_MISMATCH -> new RegistrarCertificateHostnameMismatchException();
+      };
+    }
+
+    logger.atWarning().log(
+        "Non-matching certificate hash (%s) for %s, wanted either %s or %s.",
+        sanitizeForLog(presentedHash),
+        registrar.getRegistrarId(),
+        registrar.getClientCertificateHash(),
+        registrar.getFailoverClientCertificateHash());
+    throw new BadRegistrarCertificateException();
+  }
+
+  private void validatePresentedCertificateNotRevoked(Registrar registrar)
+      throws RevokedRegistrarCertificateException {
+    if (clientCertificateHash.isPresent()
+        && isCertificateRevoked(
+            clientCertificateHash.get(), registrar.getRevokedClientCertificateHashes())) {
+      logger.atWarning().log(
+          "Authentication error: Client certificate hash (%s) is revoked for registrar %s.",
+          sanitizeForLog(clientCertificateHash.get()), registrar.getRegistrarId());
+      throw new RevokedRegistrarCertificateException();
+    }
+  }
+
+  private static boolean hasPinnedCertificate(Registrar registrar) {
+    return registrar.getClientCertificateHash().isPresent()
+        || registrar.getFailoverClientCertificateHash().isPresent();
+  }
+
+  private static boolean matchesPinnedCertificateHash(Registrar registrar, String presentedHash) {
+    byte[] certBytes = presentedHash.getBytes(UTF_8);
+    return MessageDigest.isEqual(
             certBytes,
             registrar.getClientCertificateHash().map(x -> x.getBytes(UTF_8)).orElse(null))
-        && !MessageDigest.isEqual(
+        || MessageDigest.isEqual(
             certBytes,
-            registrar
-                .getFailoverClientCertificateHash()
-                .map(x -> x.getBytes(UTF_8))
-                .orElse(null))) {
-      logger.atWarning().log(
-          "Non-matching certificate hash (%s) for %s, wanted either %s or %s.",
-          clientCertificateHash,
-          registrar.getRegistrarId(),
-          registrar.getClientCertificateHash(),
-          registrar.getFailoverClientCertificateHash());
-      throw new BadRegistrarCertificateException();
-    }
+            registrar.getFailoverClientCertificateHash().map(x -> x.getBytes(UTF_8)).orElse(null));
+  }
+
+  private void validateMatchedPinnedCertificate(Registrar registrar)
+      throws CertificateContainsSecurityViolationsException {
     if (requireSslCertificates) {
       String passedCert =
           clientCertificateHash.equals(registrar.getClientCertificateHash())
@@ -179,6 +302,27 @@ public class TlsCredentials implements TransportCredentials {
         throw new CertificateContainsSecurityViolationsException(e);
       }
     }
+  }
+
+  private static boolean isCertificateRevoked(
+      String presentedHash, ImmutableSet<String> revokedHashes) {
+    if (revokedHashes.isEmpty()) {
+      return false;
+    }
+    byte[] presentedBytes = presentedHash.getBytes(UTF_8);
+    boolean revoked = false;
+    for (String revokedHash : revokedHashes) {
+      revoked |= MessageDigest.isEqual(presentedBytes, revokedHash.getBytes(UTF_8));
+    }
+    return revoked;
+  }
+
+  private static String sanitizeForLog(String value) {
+    String sanitized = value.replace('\r', '_').replace('\n', '_');
+    if (sanitized.length() <= MAX_LOGGED_HASH_LENGTH) {
+      return sanitized;
+    }
+    return sanitized.substring(0, MAX_LOGGED_HASH_LENGTH - 3) + "...";
   }
 
   private void validatePassword(Registrar registrar, String password)
@@ -200,6 +344,28 @@ public class TlsCredentials implements TransportCredentials {
   public static class BadRegistrarCertificateException extends AuthenticationErrorException {
     BadRegistrarCertificateException() {
       super("Registrar certificate does not match stored certificate");
+    }
+  }
+
+  /** Registrar certificate has been revoked. */
+  public static class RevokedRegistrarCertificateException extends AuthenticationErrorException {
+    RevokedRegistrarCertificateException() {
+      super("Registrar certificate has been revoked");
+    }
+  }
+
+  /** Registrar certificate chain could not be validated against trusted root CAs. */
+  public static class UntrustedRegistrarCertificateException extends AuthenticationErrorException {
+    UntrustedRegistrarCertificateException() {
+      super("Registrar certificate chain is not trusted");
+    }
+  }
+
+  /** Registrar certificate does not match any allowed hostname. */
+  public static class RegistrarCertificateHostnameMismatchException
+      extends AuthenticationErrorException {
+    RegistrarCertificateHostnameMismatchException() {
+      super("Registrar certificate does not match any allowed hostname");
     }
   }
 
@@ -252,8 +418,51 @@ public class TlsCredentials implements TransportCredentials {
     @Header(ProxyHttpHeaders.CERTIFICATE_HASH)
     static Optional<String> provideClientCertificateHash(HttpServletRequest req) {
       // Note: This header is actually required, we just want to handle its absence explicitly
-      // by throwing an EPP exception rather than a generic Bad Request exception.
-      return extractOptionalHeader(req, ProxyHttpHeaders.CERTIFICATE_HASH);
+      // by throwing an EPP exception rather than a generic Bad Request exception. Duplicate
+      // headers fail closed so an intermediary cannot smuggle a second (potentially revoked) hash.
+      Enumeration<String> headers = req.getHeaders(ProxyHttpHeaders.CERTIFICATE_HASH);
+      if (headers == null || !headers.hasMoreElements()) {
+        return Optional.empty();
+      }
+      String first = headers.nextElement();
+      if (headers.hasMoreElements()) {
+        throw new BadRequestException("Multiple X-SSL-Certificate headers present");
+      }
+      return Optional.ofNullable(emptyToNull(first));
+    }
+
+    @Provides
+    @Header(ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED)
+    static boolean provideClientCertificateChainValidated(HttpServletRequest req) {
+      return extractSingleHeaderOrWarn(
+              req,
+              ProxyHttpHeaders.CERTIFICATE_CHAIN_VALIDATED,
+              "treating certificate chain as unvalidated")
+          .map("true"::equals)
+          .orElse(false);
+    }
+
+    @Provides
+    @Header(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES)
+    static ImmutableSet<String> provideClientCertificateHostnames(HttpServletRequest req) {
+      return extractSingleHeaderOrWarn(
+              req, ProxyHttpHeaders.CERTIFICATE_HOSTNAMES, "ignoring certificate hostnames")
+          .map(value -> parseHostnamesHeader(value))
+          .orElse(ImmutableSet.of());
+    }
+
+    private static Optional<String> extractSingleHeaderOrWarn(
+        HttpServletRequest req, String headerName, String fallbackAction) {
+      Enumeration<String> headers = req.getHeaders(headerName);
+      if (headers == null || !headers.hasMoreElements()) {
+        return Optional.empty();
+      }
+      String first = headers.nextElement();
+      if (headers.hasMoreElements()) {
+        logger.atWarning().log("Duplicate %s headers received; %s.", headerName, fallbackAction);
+        return Optional.empty();
+      }
+      return Optional.ofNullable(first);
     }
 
     @Provides

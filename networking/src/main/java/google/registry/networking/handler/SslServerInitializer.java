@@ -17,12 +17,12 @@ package google.registry.networking.handler;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static google.registry.util.X509Utils.extractHostnames;
+import static google.registry.util.X509Utils.formatHostnamesForLog;
 import static google.registry.util.X509Utils.getCertificateHash;
 import static google.registry.util.X509Utils.getDefaultTrustManager;
 import static google.registry.util.X509Utils.validateCertificateChain;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.flogger.FluentLogger;
 import google.registry.util.X509Utils.CertificateChainValidationResult;
@@ -124,7 +124,6 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
   private static final ImmutableList<String> SUPPORTED_TLS_VERSIONS =
       ImmutableList.of("TLSv1.3", "TLSv1.2");
 
-  private static final int MAX_LOGGED_HOSTNAMES = 10;
   private static final int MAX_LOGGED_FAILURE_REASON_CHARS = 512;
 
   private static final FluentLogger logger = FluentLogger.forEnclosingClass();
@@ -289,17 +288,6 @@ public class SslServerInitializer<C extends Channel> extends ChannelInitializer<
       channel.attr(CLIENT_CERTIFICATE_PROMISE_KEY).set(clientCertificatePromise);
     }
     channel.pipeline().addLast(sslHandler);
-  }
-
-  @VisibleForTesting
-  static String formatHostnamesForLog(ImmutableList<String> hostnames) {
-    checkNotNull(hostnames, "hostnames");
-    if (hostnames.size() <= MAX_LOGGED_HOSTNAMES) {
-      return hostnames.toString();
-    }
-    return String.format(
-        "[%s, ... (%d total)]",
-        Joiner.on(", ").join(hostnames.subList(0, MAX_LOGGED_HOSTNAMES)), hostnames.size());
   }
 
   // Sanitize and bound the failure reason logged at INFO: because this handler accepts arbitrary
