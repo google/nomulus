@@ -15,14 +15,22 @@
 package google.registry.util;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.io.BaseEncoding.base64;
+import static com.google.common.io.BaseEncoding.base64Url;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.util.X509Utils.MAX_CERTIFICATE_CHAIN_BYTES;
 import static google.registry.util.X509Utils.MAX_CERTIFICATE_CHAIN_LENGTH;
 import static google.registry.util.X509Utils.MAX_HOSTNAMES_HEADER_BYTES;
 import static google.registry.util.X509Utils.createPkixTrustManager;
 import static google.registry.util.X509Utils.extractHostnames;
+import static google.registry.util.X509Utils.formatHostnamesForLog;
 import static google.registry.util.X509Utils.formatHostnamesHeader;
+import static google.registry.util.X509Utils.getCertificateHash;
 import static google.registry.util.X509Utils.getDefaultTrustManager;
+import static google.registry.util.X509Utils.isValidCertificateHash;
+import static google.registry.util.X509Utils.normalizeCertificateHostname;
+import static google.registry.util.X509Utils.parseHostnamesHeader;
 import static google.registry.util.X509Utils.validateCertificateChain;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.time.ZoneOffset.UTC;
@@ -38,6 +46,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.testing.TestLogHandler;
 import google.registry.util.X509Utils.CertificateChainValidationResult;
 import java.io.ByteArrayInputStream;
@@ -1459,5 +1468,158 @@ class X509UtilsTest {
     } finally {
       logger.removeHandler(logHandler);
     }
+  }
+
+  @Test
+  void testIsValidCertificateHash() {
+    String validHash = getCertificateHash(rootCa.cert());
+    assertThat(isValidCertificateHash(validHash)).isTrue();
+    // Flip a non-significant trailing bit in the last base64 character (e.g., 32 bytes = 256 bits,
+    // 43 base64 chars = 258 bits -> 2 trailing bits must be zero in canonical encoding).
+    byte[] zeros = new byte[32];
+    String canonicalZeroHash = base64().omitPadding().encode(zeros);
+    assertThat(isValidCertificateHash(canonicalZeroHash)).isTrue();
+    String nonCanonicalTrailingBitHash =
+        canonicalZeroHash.substring(0, canonicalZeroHash.length() - 1) + "B";
+    byte[] urlSafeBytes = new byte[32];
+    Arrays.fill(urlSafeBytes, (byte) 0xfb);
+    String standardPlusSlashHash = base64().omitPadding().encode(urlSafeBytes);
+    assertThat(isValidCertificateHash(standardPlusSlashHash)).isTrue();
+    String base64UrlHash = base64Url().omitPadding().encode(urlSafeBytes);
+    assertThat(base64UrlHash).contains("-");
+    assertThat(base64UrlHash).contains("_");
+
+    for (String invalid :
+        Arrays.asList(
+            null,
+            "",
+            " ",
+            validHash + "=",
+            validHash.substring(0, 42) + "=",
+            validHash.substring(0, 42) + " ",
+            validHash.substring(0, 42) + "\n",
+            " " + validHash,
+            validHash + " ",
+            validHash + "\n",
+            nonCanonicalTrailingBitHash,
+            base64UrlHash,
+            "A".repeat(4096),
+            "0".repeat(64),
+            base64().omitPadding().encode(new byte[31]),
+            base64().omitPadding().encode(new byte[33]),
+            "bad\r\nhash")) {
+      assertThat(isValidCertificateHash(invalid)).isFalse();
+    }
+  }
+
+  @Test
+  void testParseHostnamesHeader_splitsTrimsLowercasesAndDeduplicates() {
+    assertThat(parseHostnamesHeader(null)).isEmpty();
+    assertThat(parseHostnamesHeader("")).isEmpty();
+    assertThat(parseHostnamesHeader(" , , ")).isEmpty();
+    assertThat(
+            parseHostnamesHeader(
+                " EPP1.Example.TLD ,, epp2.example.tld,epp1.example.tld, xn--q9jyb4c.example "))
+        .containsExactly("epp1.example.tld", "epp2.example.tld", "xn--q9jyb4c.example")
+        .inOrder();
+    String maxLengthToken = "a".repeat(253);
+    String oversizedToken = "b".repeat(254);
+    assertThat(parseHostnamesHeader(maxLengthToken + "," + oversizedToken))
+        .containsExactly(maxLengthToken);
+  }
+
+  @Test
+  void testParseHostnamesHeader_preservesWildcardsAndTrailingDotsAsIs() {
+    assertThat(parseHostnamesHeader("*.Example.TLD, EPP.Example.TLD., epp.example.tld"))
+        .containsExactly("*.example.tld", "epp.example.tld.", "epp.example.tld")
+        .inOrder();
+  }
+
+  @Test
+  void testParseHostnamesHeader_rejectsControlCharsTabsUnicodeWhitespaceAndChecksAsciiBoundaries() {
+    // Only ASCII spaces are trimmed; leading/trailing \r, \n, \t, and Unicode whitespace (\u3000,
+    // \u2000) must reject the token rather than being silently stripped.
+    assertThat(
+            parseHostnamesHeader(
+                "good.example,!bang.example,~tilde.example,"
+                    + "\repp.example.tld\n, \repp2.example.tld ,\tepp3.example.tld,"
+                    + "\u3000epp4.example.tld,\u2000epp5.example.tld,"
+                    + "bad\r\n.example,bad\t.example,bad\0.example,bad\u007f.example,"
+                    + "has space.example,ünicode.example,also-good.example"))
+        .containsExactly("good.example", "!bang.example", "~tilde.example", "also-good.example")
+        .inOrder();
+  }
+
+  @Test
+  void testNormalizeCertificateHostname_enforcesStrictAsciiDnsHostnames() {
+    assertThat(normalizeCertificateHostname("EPP1.Example.TLD")).hasValue("epp1.example.tld");
+    assertThat(normalizeCertificateHostname("XN--Q9JYB4C.EXAMPLE")).hasValue("xn--q9jyb4c.example");
+    String maxLabelHost = "a".repeat(63) + ".example";
+    assertThat(normalizeCertificateHostname(maxLabelHost)).hasValue(maxLabelHost);
+    String maxLengthHost =
+        "a".repeat(63) + "." + "b".repeat(63) + "." + "c".repeat(63) + "." + "d".repeat(61);
+    assertThat(maxLengthHost).hasLength(253);
+    assertThat(normalizeCertificateHostname(maxLengthHost)).hasValue(maxLengthHost);
+    String oversizedHost = maxLengthHost + "e";
+    assertThat(oversizedHost).hasLength(254);
+
+    for (String invalid :
+        Arrays.asList(
+            null,
+            "",
+            ".",
+            "*",
+            "*.example.tld",
+            "epp.*.example.tld",
+            "epp.example.*",
+            "epp.example.tld.",
+            "localhost",
+            "http://epp.example:443/path",
+            "a..b",
+            "-bad.example",
+            "bad-.example",
+            "ab--cd.example",
+            "a".repeat(64) + ".example",
+            oversizedHost,
+            "_underscore.example",
+            "!@#$",
+            "192.0.2.1",
+            "has space.example",
+            "a.example,b.example",
+            "bad\r\n.example",
+            "bad\u007f.example",
+            "epp.みんな")) {
+      assertThat(normalizeCertificateHostname(invalid)).isEmpty();
+    }
+  }
+
+  @Test
+  void testFormatHostnamesForLog_boundsOutput() {
+    assertThrows(NullPointerException.class, () -> formatHostnamesForLog(null));
+    assertThat(formatHostnamesForLog(ImmutableList.of())).isEqualTo("[]");
+    assertThat(formatHostnamesForLog(ImmutableSet.of("h0.example.tld")))
+        .isEqualTo("[h0.example.tld]");
+    assertThat(formatHostnamesForLog(ImmutableSet.of("bad\r\nhost.example")))
+        .isEqualTo("[bad__host.example]");
+    String maxLengthHost = "a".repeat(253);
+    assertThat(formatHostnamesForLog(ImmutableSet.of(maxLengthHost)))
+        .isEqualTo("[" + maxLengthHost + "]");
+    String oversizedHost = "b".repeat(254);
+    assertThat(formatHostnamesForLog(ImmutableSet.of(oversizedHost)))
+        .isEqualTo("[" + "b".repeat(250) + "...]");
+
+    ImmutableList<String> tenHosts =
+        IntStream.range(0, 10).mapToObj(i -> "h" + i + ".example.tld").collect(toImmutableList());
+    assertThat(formatHostnamesForLog(tenHosts)).isEqualTo(tenHosts.toString());
+
+    ImmutableSet<String> elevenHosts =
+        IntStream.range(0, 11)
+            .mapToObj(i -> i == 0 ? "h0\r\n.example.tld" : "h" + i + ".example.tld")
+            .collect(toImmutableSet());
+    assertThat(formatHostnamesForLog(elevenHosts))
+        .isEqualTo(
+            "[h0__.example.tld, h1.example.tld, h2.example.tld, h3.example.tld, h4.example.tld,"
+                + " h5.example.tld, h6.example.tld, h7.example.tld, h8.example.tld,"
+                + " h9.example.tld, ... (11 total)]");
   }
 }
