@@ -14,8 +14,12 @@
 
 package google.registry.flows;
 
+import static google.registry.model.common.FeatureFlag.FeatureName.ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH;
+import static google.registry.model.common.FeatureFlag.FeatureStatus.ACTIVE;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT2_HASH;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT3_HASH;
 import static google.registry.testing.DatabaseHelper.loadRegistrar;
+import static google.registry.testing.DatabaseHelper.persistFeatureFlag;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.X509Utils.getCertificateHash;
@@ -46,6 +50,8 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 /** Test logging in with TLS credentials. */
 class EppLoginTlsTest extends EppTestCase {
 
+  private static final Instant NOW = Instant.parse("2020-11-01T00:00:00Z");
+
   @RegisterExtension
   final JpaIntegrationTestExtension jpa =
       new JpaTestExtensions.Builder().buildIntegrationTestExtension();
@@ -64,12 +70,20 @@ class EppLoginTlsTest extends EppTestCase {
           clock);
 
   void setCredentials(String clientCertificateHash) {
+    setCredentials(clientCertificateHash, false, ImmutableSet.of());
+  }
+
+  void setCredentials(
+      String clientCertificateHash, boolean chainValidated, ImmutableSet<String> hostnames) {
     setTransportCredentials(
         new TlsCredentials(
             true,
             Optional.ofNullable(clientCertificateHash),
+            chainValidated,
+            hostnames,
             Optional.of(InetAddresses.forString("192.168.1.100")),
-            certificateChecker));
+            certificateChecker,
+            clock));
   }
 
   @BeforeEach
@@ -263,5 +277,174 @@ class EppLoginTlsTest extends EppTestCase {
                 Certificate validity period is too long; it must be less than or equal to 398\
                  days.\
                 """));
+  }
+
+  @Test
+  void testHostnameAuth_succeedsWithoutPinnedCertificate() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setFailoverClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT2_HASH, true, ImmutableSet.of("epp.newregistrar.example"));
+    assertThatLoginSucceeds("NewRegistrar", "foo-BAR2");
+    assertThatLogoutSucceeds();
+  }
+
+  @Test
+  void testHostnameAuth_revokedCertificateFails2200() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .setRevokedClientCertificateHashes(ImmutableSet.of(SAMPLE_CERT3_HASH))
+            .build());
+    setCredentials(SAMPLE_CERT3_HASH, true, ImmutableSet.of("epp.newregistrar.example"));
+    assertThatLogin("NewRegistrar", "foo-BAR2")
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of("CODE", "2200", "MSG", "Registrar certificate has been revoked"));
+  }
+
+  @Test
+  void testHostnameAuth_untrustedChainFails2200() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT2_HASH, false, ImmutableSet.of("epp.newregistrar.example"));
+    assertThatLogin("NewRegistrar", "foo-BAR2")
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of("CODE", "2200", "MSG", "Registrar certificate chain is not trusted"));
+  }
+
+  @Test
+  void testHostnameAuth_hostnameMismatchFails2200() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT2_HASH, true, ImmutableSet.of("other.newregistrar.example"));
+    assertThatLogin("NewRegistrar", "foo-BAR2")
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of(
+                "CODE",
+                "2200",
+                "MSG",
+                "Registrar certificate does not match any allowed hostname"));
+  }
+
+  @Test
+  void testHostnameAuth_fallsBackToPinnedCertificate() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT3_HASH, false, ImmutableSet.of());
+    assertThatLoginSucceeds("NewRegistrar", "foo-BAR2");
+    assertThatLogoutSucceeds();
+  }
+
+  @Test
+  void testHostnameAuth_fallsBackToFailoverCertificate() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setFailoverClientCertificate(CertificateSamples.SAMPLE_CERT3, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT3_HASH, true, ImmutableSet.of("other.newregistrar.example"));
+    assertThatLoginSucceeds("NewRegistrar", "foo-BAR2");
+    assertThatLogoutSucceeds();
+  }
+
+  @Test
+  void testHostnameAuth_wrongPasswordStillFails2200() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setFailoverClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT2_HASH, true, ImmutableSet.of("epp.newregistrar.example"));
+    assertThatLogin("NewRegistrar", "incorrect")
+        .atTime(NOW)
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of("CODE", "2200", "MSG", "Registrar password is incorrect"));
+  }
+
+  @Test
+  void testHostnameAuth_flagAbsentIgnoresAllowedHostnames() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.newregistrar.example"))
+            .build());
+    setCredentials(SAMPLE_CERT2_HASH, true, ImmutableSet.of("epp.newregistrar.example"));
+    assertThatLogin("NewRegistrar", "foo-BAR2")
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of(
+                "CODE", "2200", "MSG", "Registrar certificate does not match stored certificate"));
+  }
+
+  @Test
+  void testHostnameAuth_sharedGatewayAllowsAuthorizedRegistrarsAndRejectsOthers() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setFailoverClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.shared-gateway.example"))
+            .build());
+    persistResource(
+        loadRegistrar("TheRegistrar")
+            .asBuilder()
+            .setClientCertificate(null, NOW)
+            .setFailoverClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.shared-gateway.example"))
+            .build());
+
+    // Two registrars sharing a gateway hostname can both log in with their own passwords.
+    setCredentials(SAMPLE_CERT2_HASH, true, ImmutableSet.of("epp.shared-gateway.example"));
+    assertThatLoginSucceeds("NewRegistrar", "foo-BAR2");
+    assertThatLogoutSucceeds();
+    assertThatLoginSucceeds("TheRegistrar", "password2");
+    assertThatLogoutSucceeds();
+
+    // A registrar without that shared hostname is rejected on the same TLS certificate.
+    persistResource(
+        loadRegistrar("TheRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.other.example"))
+            .build());
+    assertThatLogin("TheRegistrar", "password2")
+        .hasResponse(
+            "response_error.xml",
+            ImmutableMap.of(
+                "CODE",
+                "2200",
+                "MSG",
+                "Registrar certificate does not match any allowed hostname"));
   }
 }
