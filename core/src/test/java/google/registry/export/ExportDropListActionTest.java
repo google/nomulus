@@ -16,6 +16,7 @@ package google.registry.export;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.testing.DatabaseHelper.createTld;
+import static google.registry.testing.DatabaseHelper.newDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistDeletedDomain;
 import static google.registry.testing.DatabaseHelper.persistResource;
@@ -42,6 +43,7 @@ import google.registry.testing.FakeClock;
 import google.registry.testing.SystemPropertyExtension;
 import google.registry.util.RegistryEnvironment;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,10 +55,13 @@ import org.mockito.ArgumentCaptor;
 /** Unit tests for {@link ExportDropListAction}. */
 class ExportDropListActionTest {
 
+  private static final Instant NOW = Instant.parse("2020-02-02T02:02:02Z");
+  private static final Duration XAP_LENGTH = Duration.ofDays(10);
+
   private final DriveConnection driveConnection = mock(DriveConnection.class);
   private final ArgumentCaptor<byte[]> bytesExportedToDrive = ArgumentCaptor.forClass(byte[].class);
   private ExportDropListAction action;
-  private final FakeClock clock = new FakeClock(Instant.parse("2020-02-02T02:02:02Z"));
+  private final FakeClock clock = new FakeClock(NOW);
 
   @RegisterExtension
   final JpaIntegrationTestExtension jpa =
@@ -109,6 +114,17 @@ class ExportDropListActionTest {
     action.clock = clock;
     action.driveConnection = driveConnection;
     action.driveFolderId = Optional.of("drop_list_folder_id");
+    action.domainExpiryAccessPeriodTotalLength = XAP_LENGTH;
+  }
+
+  private static void persistDomainWithLifetime(
+      String domainName, Instant creationTime, Instant deletionTime) {
+    persistResource(
+        newDomain(domainName)
+            .asBuilder()
+            .setCreationTimeForTest(creationTime)
+            .setDeletionTime(deletionTime)
+            .build());
   }
 
   private void verifyExportedToDrive(String expectedCsv) throws Exception {
@@ -137,7 +153,13 @@ class ExportDropListActionTest {
     // Pending delete domain on test TLD with XAP enabled in non-PROD -> included
     persistDeletedDomain("test.testtld", Instant.parse("2020-02-06T02:02:02Z"));
 
-    // Pending delete domain on open TLD with XAP disabled -> excluded
+    // Domain currently in XAP on open TLD -> included
+    persistDeletedDomain("in-xap.open1", Instant.parse("2020-02-01T02:02:02Z"));
+
+    // Domain deleted past the XAP window on open TLD -> excluded
+    persistDeletedDomain("expired-xap.open1", Instant.parse("2020-01-22T02:02:02Z"));
+
+    // Pending delete and recently deleted domains on open TLD with XAP disabled -> excluded
     createTld("noxap");
     persistResource(
         Tld.get("noxap")
@@ -147,9 +169,7 @@ class ExportDropListActionTest {
                 ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.DISABLED))
             .build());
     persistDeletedDomain("noxap.noxap", Instant.parse("2020-02-05T02:02:02Z"));
-
-    // Already deleted domain on open TLD -> excluded
-    persistDeletedDomain("deleted.open1", Instant.parse("2020-02-01T02:02:02Z"));
+    persistDeletedDomain("noxap-recent.noxap", Instant.parse("2020-02-01T02:02:02Z"));
 
     action.run();
 
@@ -158,8 +178,181 @@ class ExportDropListActionTest {
         domain_name,tld,deletion_time
         alpha.open2,open2,2020-02-04T02:02:02Z
         closed.closed,closed,2020-02-05T02:02:02Z
+        in-xap.open1,open1,2020-02-01T02:02:02Z
         test.testtld,testtld,2020-02-06T02:02:02Z
         zebra.open1,open1,2020-02-07T02:02:02Z
+        """);
+  }
+
+  @Test
+  void test_xapWindowBoundaries() throws Exception {
+    // Deleted exactly at XAP window start (now - 10d) -> XAP has ended, excluded
+    persistDeletedDomain("xap-ended.open1", Instant.parse("2020-01-23T02:02:02Z"));
+
+    // Deleted 1ms after XAP window start -> still in XAP, included
+    persistDeletedDomain("xap-last-ms.open1", Instant.parse("2020-01-23T02:02:02.001Z"));
+
+    // Deleted at exact now (non-AGP) -> just entered XAP, included
+    persistDeletedDomain("xap-just-started.open1", NOW);
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        xap-just-started.open1,open1,2020-02-02T02:02:02Z
+        xap-last-ms.open1,open1,2020-01-23T02:02:02.001Z
+        """);
+  }
+
+  @Test
+  void test_excludesAddGracePeriodDeletions() throws Exception {
+    // Default AGP is 5 days on open1.
+    // Deleted 1 day after creation -> AGP delete, excluded
+    persistDomainWithLifetime(
+        "agp-within.open1",
+        Instant.parse("2020-01-31T02:02:02Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
+    // Deleted at exact 5-day AGP boundary -> AGP delete, excluded
+    persistDomainWithLifetime(
+        "agp-exact.open1",
+        Instant.parse("2020-01-27T02:02:02Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
+    // Deleted 1ms after 5-day AGP -> eligible for XAP, included
+    persistDomainWithLifetime(
+        "agp-after.open1",
+        Instant.parse("2020-01-27T02:02:01.999Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
+    // TLD with custom 1-minute AGP length (matching sandbox configuration)
+    createTld("shortagp");
+    persistResource(
+        Tld.get("shortagp")
+            .asBuilder()
+            .setAddGracePeriodLength(Duration.ofMinutes(1))
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistDomainWithLifetime(
+        "short-agp-excluded.shortagp",
+        Instant.parse("2020-02-01T02:01:02Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+    persistDomainWithLifetime(
+        "short-agp-included.shortagp",
+        Instant.parse("2020-02-01T02:01:01.999Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        agp-after.open1,open1,2020-02-01T02:02:02Z
+        short-agp-included.shortagp,shortagp,2020-02-01T02:02:02Z
+        """);
+  }
+
+  @Test
+  void test_excludesDomainsCaughtInXap() throws Exception {
+    // Dropped into XAP, then re-registered and currently active -> excluded
+    persistDomainWithLifetime(
+        "caught.open1",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+    persistActiveDomain("caught.open1", Instant.parse("2020-01-31T02:02:02Z"));
+
+    // Uncaught domain in XAP -> included
+    persistDomainWithLifetime(
+        "still-in-xap.open1",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        still-in-xap.open1,open1,2020-01-30T02:02:02Z
+        """);
+  }
+
+  @Test
+  void test_excludesDomainsCaughtInXapAndDroppedInAgp() throws Exception {
+    // Dropped into XAP, caught during XAP, then deleted during AGP -> excluded
+    persistDomainWithLifetime(
+        "caught-then-agp.open1",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+    persistDomainWithLifetime(
+        "caught-then-agp.open1",
+        Instant.parse("2020-01-31T02:02:02Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
+    // Same-instant edge case: caught and AGP-deleted at the exact deletion time of the prior drop
+    persistDomainWithLifetime(
+        "same-instant-agp.open1",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+    persistDomainWithLifetime(
+        "same-instant-agp.open1",
+        Instant.parse("2020-01-30T02:02:02Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+
+    action.run();
+
+    verifyExportedToDrive("domain_name,tld,deletion_time\n");
+  }
+
+  @Test
+  void test_supersededDomain_exportsOnlyNewestEligibleDeletion() throws Exception {
+    // Dropped into XAP, caught, and later scheduled for a future deletion -> only future row shown
+    persistDomainWithLifetime(
+        "redropping.open1",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-24T02:02:02Z"));
+    persistDomainWithLifetime(
+        "redropping.open1",
+        Instant.parse("2020-01-24T12:00:00Z"),
+        Instant.parse("2020-03-06T12:00:00Z"));
+
+    // Previously deleted long ago, re-registered, and now in XAP -> newest XAP row shown
+    persistDomainWithLifetime(
+        "reborn-in-xap.open1",
+        Instant.parse("2018-01-01T00:00:00Z"),
+        Instant.parse("2019-01-01T00:00:00Z"));
+    persistDomainWithLifetime(
+        "reborn-in-xap.open1",
+        Instant.parse("2019-06-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+
+    // Short-AGP TLD: dropped into XAP, caught, held past AGP, dropped into XAP again -> only latest
+    createTld("shortagp");
+    persistResource(
+        Tld.get("shortagp")
+            .asBuilder()
+            .setAddGracePeriodLength(Duration.ofMinutes(1))
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    persistDomainWithLifetime(
+        "double-xap.shortagp",
+        Instant.parse("2019-01-01T00:00:00Z"),
+        Instant.parse("2020-01-30T02:02:02Z"));
+    persistDomainWithLifetime(
+        "double-xap.shortagp",
+        Instant.parse("2020-01-31T02:00:00Z"),
+        Instant.parse("2020-01-31T02:05:00Z"));
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        double-xap.shortagp,shortagp,2020-01-31T02:05:00Z
+        reborn-in-xap.open1,open1,2020-01-30T02:02:02Z
+        redropping.open1,open1,2020-03-06T12:00:00Z
         """);
   }
 
@@ -167,12 +360,14 @@ class ExportDropListActionTest {
   void test_exportsDropList_excludesTestTldsInProduction() throws Exception {
     RegistryEnvironment.PRODUCTION.setup(systemPropertyExtension);
 
-    // Pending delete domains on open TLD and non-invoicing TLD with XAP enabled -> included
+    // Pending delete and in-XAP domains on REAL TLDs with XAP enabled -> included
     persistDeletedDomain("alpha.open2", Instant.parse("2020-02-04T02:02:02Z"));
     persistDeletedDomain("closed.closed", Instant.parse("2020-02-05T02:02:02Z"));
+    persistDeletedDomain("in-xap.open1", Instant.parse("2020-02-01T02:02:02Z"));
 
-    // Pending delete domain on test TLD with XAP enabled -> excluded in PROD
+    // Pending delete and in-XAP domains on test TLD with XAP enabled -> excluded in PROD
     persistDeletedDomain("test.testtld", Instant.parse("2020-02-06T02:02:02Z"));
+    persistDeletedDomain("test-in-xap.testtld", Instant.parse("2020-02-01T02:02:02Z"));
 
     action.run();
 
@@ -181,6 +376,7 @@ class ExportDropListActionTest {
         domain_name,tld,deletion_time
         alpha.open2,open2,2020-02-04T02:02:02Z
         closed.closed,closed,2020-02-05T02:02:02Z
+        in-xap.open1,open1,2020-02-01T02:02:02Z
         """);
   }
 

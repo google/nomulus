@@ -1186,18 +1186,28 @@ public class DomainFlowUtils {
   }
 
   /**
+   * Returns true if a domain with the given creation and deletion times was deleted during its Add
+   * Grace Period (AGP).
+   *
+   * <p>Per policy, domains deleted during AGP are not subject to Expiry Access Period (XAP) fees or
+   * reservation restrictions upon subsequent re-registration.
+   */
+  public static boolean wasDeletedDuringAddGracePeriod(
+      @Nullable Instant creationTime, @Nullable Instant deletionTime, Tld tld) {
+    if (creationTime == null || deletionTime == null) {
+      return false;
+    }
+    return !deletionTime.isAfter(creationTime.plus(tld.getAddGracePeriodLength()));
+  }
+
+  /**
    * Returns true if the domain was deleted during its Add Grace Period (AGP).
    *
    * <p>Per policy, domains deleted during AGP are not subject to Expiry Access Period (XAP) fees or
    * reservation restrictions upon subsequent re-registration.
    */
   public static boolean wasDeletedDuringAddGracePeriod(Domain domain, Tld tld) {
-    if (domain.getCreationTime() == null || domain.getDeletionTime() == null) {
-      return false;
-    }
-    return !domain
-        .getDeletionTime()
-        .isAfter(domain.getCreationTime().plus(tld.getAddGracePeriodLength()));
+    return wasDeletedDuringAddGracePeriod(domain.getCreationTime(), domain.getDeletionTime(), tld);
   }
 
   /**
