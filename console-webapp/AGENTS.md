@@ -29,3 +29,32 @@ applies.
     `switchMap` so stale responses cannot act on the wrong registrar.
 -   **Nested `@if`:** Never flatten nested `@if (!cond) { @if (...) { ... } }`
     into `@if (cond) { } @else if (...)` with a dummy empty block.
+
+## Simplicity, Reuse, and Test Hygiene
+
+-   **Extract Repeated UI Blocks:** When adding a second or third structurally
+    similar UI section (for example, editable string lists), extract a
+    standalone component (`input()`/`model()`/`output()`) instead of duplicating
+    template markup, styles, or handlers. Prefer separate `<mat-card>` edit
+    flows over growing one large form behind a single Edit button.
+-   **Unify Inside Touched Files:** Do not introduce parallel duplicate types,
+    converters, or methods beside identical existing ones just to keep a diff
+    narrow (for example, adding a second `{ value: string }` interface or
+    separate add/remove wrappers). Unify in place inside files you are already
+    modifying.
+-   **Keep Payload Logic in Services:** Normalization, unchanged-field diffing,
+    and feature-flag field omission belong in `*.service.ts`, not component
+    `save()` handlers.
+-   **Avoid Wrapper Types and Signal Mutation:** Track row identity inside child
+    components (`FormArray` or local IDs) so parents pass plain arrays (e.g.,
+    `string[]`) instead of `{ value: string }` wrappers mutated in place inside
+    `signal()` / `linkedSignal()` via `[(ngModel)]`.
+-   **Trust `strict: true`:** Do not add runtime null/undefined guards or
+    `as unknown as` null-cast tests for states TypeScript already forbids;
+    reserve runtime checks for untrusted API boundaries.
+-   **Keep Vitest Specs Lean:** Create fresh per-test signals in `beforeEach`
+    instead of mutating shared mock signals with `try`/`finally`. Collapse
+    repeated scenarios with `it.each` or helpers, unit-test reusable child
+    components once in their own spec rather than duplicating DOM flows in the
+    parent spec, and prefer accessible queries or `data-testid` over unstyled
+    CSS hook classes.

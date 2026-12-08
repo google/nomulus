@@ -112,6 +112,11 @@ INTERNAL_LEAK_PATTERNS = (
 # Warn when both the last git fetch and upstream/master tip are older than this.
 UPSTREAM_MAX_AGE_HOURS = 24
 
+# Soft per-file diff growth thresholds for console-webapp to prompt extracting
+# reusable Angular components or parameterizing Vitest specs before committing.
+CONSOLE_HTML_ADDED_LINES_WARNING = 100
+CONSOLE_SPEC_ADDED_LINES_WARNING = 250
+
 def log_error(msg):
     global errors_found
     errors_found += 1
@@ -393,9 +398,13 @@ def check_diff_anti_patterns(diff=None):
         r'^\s*(?:(?:private|protected|public|readonly)\s+)*'
         r'(?:is|in|has|show)[A-Z][a-zA-Z0-9]*\s*(?::\s*boolean)?\s*=\s*'
         r'(?:true|false|signal\s*(?:<boolean>)?\s*\(\s*(?:true|false)\s*\))')
+    angular_double_cast_pattern = re.compile(r'\bas\s+unknown\s+as\b')
 
     suppress_count = 0
     angular_bool_flags_by_file = {}
+    angular_double_casts_by_file = {}
+    console_html_added_lines = {}
+    console_spec_added_lines = {}
 
     for line in diff.split('\n'):
         if line.startswith('+++ b/'):
@@ -439,6 +448,20 @@ def check_diff_anti_patterns(diff=None):
                 if angular_bool_flag_pattern.search(code_line):
                     angular_bool_flags_by_file[current_file] = (
                         angular_bool_flags_by_file.get(current_file, 0) + 1)
+
+            # Console webapp template/spec growth and strict-mode cast checks
+            if current_file.startswith('console-webapp/src/app/'):
+                if current_file.endswith('.html'):
+                    console_html_added_lines[current_file] = (
+                        console_html_added_lines.get(current_file, 0) + 1)
+                elif current_file.endswith('.spec.ts'):
+                    console_spec_added_lines[current_file] = (
+                        console_spec_added_lines.get(current_file, 0) + 1)
+                    if (not stripped.startswith('//')
+                            and not stripped.startswith('*')
+                            and angular_double_cast_pattern.search(code_line)):
+                        angular_double_casts_by_file[current_file] = (
+                            angular_double_casts_by_file.get(current_file, 0) + 1)
 
             if not current_file.endswith('.java'):
                 continue
@@ -548,6 +571,26 @@ def check_diff_anti_patterns(diff=None):
             log_warning(
                 f"[{ts_file}] Added {flag_count} boolean UI-state flags. Prefer a single Signal"
                 " discriminated union rendered via @switch so impossible UI states are unrepresentable.")
+
+    for html_file, added in sorted(console_html_added_lines.items()):
+        if added >= CONSOLE_HTML_ADDED_LINES_WARNING:
+            log_warning(
+                f"[{html_file}] Added {added} lines to a single Angular template"
+                f" (threshold: {CONSOLE_HTML_ADDED_LINES_WARNING}). Consider extracting a reusable"
+                " standalone component instead of duplicating markup (see console-webapp/AGENTS.md).")
+
+    for spec_file, added in sorted(console_spec_added_lines.items()):
+        if added >= CONSOLE_SPEC_ADDED_LINES_WARNING:
+            log_warning(
+                f"[{spec_file}] Added {added} lines to a single Vitest spec"
+                f" (threshold: {CONSOLE_SPEC_ADDED_LINES_WARNING}). Consider fresh per-test signals,"
+                " it.each/helpers, or moving repeated DOM tests into a child component spec.")
+
+    for spec_file, cast_count in sorted(angular_double_casts_by_file.items()):
+        log_warning(
+            f"[{spec_file}] Found {cast_count} 'as unknown as' cast(s) in spec code."
+            " console-webapp compiles with strict: true; avoid testing type-impossible null/undefined"
+            " states unless at an untrusted API boundary.")
 
 def check_internal_link_leaks():
     print("\n--- Checking for Internal Link and Path Leaks ---")
@@ -972,20 +1015,34 @@ def check_servlet_input_stream_dual_injection(diff_files=None, root_dir="."):
     if not found_any:
         log_success("No dual ServletInputStream injections detected.")
 
-def check_missing_tests():
+def check_missing_tests(diff_files=None):
     print("\n--- Checking for Missing Tests ---")
-    diff_files = get_diff_files()
+    if diff_files is None:
+        diff_files = get_diff_files()
     main_prefixes = tuple(f"{m}/src/main/" for m in TESTED_MODULES)
     test_prefixes = tuple(f"{m}/src/test/" for m in TESTED_MODULES)
     main_files_modified = any(
         f.startswith(main_prefixes) and f.endswith('.java') for f in diff_files)
     test_files_modified = any(
         f.startswith(test_prefixes) and f.endswith('Test.java') for f in diff_files)
+    console_ts_modified = any(
+        f.startswith('console-webapp/src/app/')
+        and f.endswith('.ts')
+        and not f.endswith('.spec.ts')
+        for f in diff_files)
+    console_spec_modified = any(
+        f.startswith('console-webapp/src/app/') and f.endswith('.spec.ts')
+        for f in diff_files)
 
+    warned = False
     if main_files_modified and not test_files_modified:
+        warned = True
         log_warning("Production code (.java files in src/main/) was modified, but no corresponding tests (.java files in src/test/) were added or updated. You MUST proactively write tests for any new logic or bug fixes.")
-    else:
-        log_success("Test coverage check passed (tests were included or no production Java code was changed).")
+    if console_ts_modified and not console_spec_modified:
+        warned = True
+        log_warning("Frontend code (.ts files in console-webapp/src/app/) was modified, but no corresponding Vitest specs (.spec.ts) were added or updated.")
+    if not warned:
+        log_success("Test coverage check passed (tests were included or no production code was changed).")
 
 def main():
     print("========================================")
