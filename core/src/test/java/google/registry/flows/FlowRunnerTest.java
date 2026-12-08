@@ -205,8 +205,11 @@ class FlowRunnerTest {
         new TlsCredentials(
             true,
             Optional.of("abc123def"),
+            false,
+            ImmutableSet.of(),
             Optional.of(InetAddresses.forString("127.0.0.1")),
-            certificateChecker);
+            certificateChecker,
+            clock);
     flowRunner.run(eppMetricBuilder);
     assertThat(Splitter.on("\n\t").split(findFirstLogMessageByPrefix(handler, "EPP Command\n\t")))
         .contains("TlsCredentials{clientCertificateHash=abc123def," + " clientAddress=/127.0.0.1}");
