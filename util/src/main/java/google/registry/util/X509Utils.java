@@ -24,15 +24,19 @@ import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.io.BaseEncoding.base64;
 import static google.registry.util.DomainNameUtils.canonicalizeAndValidateHostname;
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.util.stream.Collectors.joining;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.base.CharMatcher;
+import com.google.common.base.Splitter;
 import com.google.common.base.Suppliers;
+import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
+import com.google.common.io.BaseEncoding;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -118,6 +122,20 @@ public final class X509Utils {
   private static final CharMatcher HEADER_SAFE_HOSTNAME_CHARS =
       CharMatcher.inRange('!', '~').and(CharMatcher.isNot(','));
 
+  private static final Splitter HOSTNAMES_HEADER_SPLITTER =
+      Splitter.on(',').trimResults(CharMatcher.is(' ')).omitEmptyStrings();
+
+  private static final BaseEncoding BASE64_NO_PADDING = base64().omitPadding();
+
+  // A SHA-256 digest is 32 bytes (256 bits), which encodes to exactly 43 unpadded base64 chars.
+  private static final int SHA256_BYTES = 32;
+  private static final int SHA256_BASE64_LENGTH = 43;
+
+  private static final int MAX_LOGGED_HOSTNAMES = 10;
+
+  // RFC 1035 §2.3.4 maximum length of an ASCII DNS hostname without a trailing dot.
+  private static final int MAX_DNS_HOSTNAME_LENGTH = 253;
+
   private static final String UNKNOWN_AUTH_TYPE = "UNKNOWN";
 
   private static final Supplier<X509TrustManager> DEFAULT_TRUST_MANAGER =
@@ -163,6 +181,20 @@ public final class X509Utils {
     } catch (CertificateException | NoSuchAlgorithmException e) {
       throw new IllegalArgumentException(e);
     }
+  }
+
+  /**
+   * Returns whether {@code hash} is a canonical unpadded base64-encoded SHA-256 digest matching the
+   * output format of {@link #getCertificateHash(X509Certificate)}.
+   */
+  public static boolean isValidCertificateHash(@Nullable String hash) {
+    if (hash == null
+        || hash.length() != SHA256_BASE64_LENGTH
+        || !BASE64_NO_PADDING.canDecode(hash)) {
+      return false;
+    }
+    byte[] decoded = BASE64_NO_PADDING.decode(hash);
+    return decoded.length == SHA256_BYTES && BASE64_NO_PADDING.encode(decoded).equals(hash);
   }
 
   /**
@@ -552,11 +584,61 @@ public final class X509Utils {
     return header.isEmpty() ? Optional.empty() : Optional.of(header.toString());
   }
 
-  // Enforce ASCII-only, no trailing dot, and exact post-canonicalization parity with OpenJDK's
-  // case-insensitive ASCII NameConstraints matching (OpenJDK's DNSName preserves trailing dots and
-  // decodes raw non-ASCII IA5String bytes >= 0x80 as U+FFFD, so stripping trailing dots or
-  // UTS46-rewriting non-ASCII values would bypass excludedSubtrees).
-  private static Optional<String> normalizeCertificateHostname(String raw) {
+  /**
+   * Parses the comma-separated {@link ProxyHttpHeaders#CERTIFICATE_HOSTNAMES} header value into a
+   * deduplicated set of lowercased ASCII entries (preserving header order).
+   *
+   * <p>Leading and trailing ASCII spaces around each comma-separated token are trimmed. Entries
+   * that are empty, exceed 253 characters (RFC 1035 DNS maximum), or contain control characters,
+   * tabs, spaces, or non-ASCII characters (including non-ASCII whitespace) are ignored. Trailing
+   * dots and wildcards are preserved as-is so downstream exact matching never silently strips or
+   * expands them.
+   */
+  public static ImmutableSet<String> parseHostnamesHeader(@Nullable String headerValue) {
+    if (headerValue == null) {
+      return ImmutableSet.of();
+    }
+    ImmutableSet.Builder<String> hostnames = new ImmutableSet.Builder<>();
+    for (String entry : HOSTNAMES_HEADER_SPLITTER.split(headerValue)) {
+      if (entry.length() <= MAX_DNS_HOSTNAME_LENGTH
+          && HEADER_SAFE_HOSTNAME_CHARS.matchesAllOf(entry)) {
+        hostnames.add(Ascii.toLowerCase(entry));
+      }
+    }
+    return hostnames.build();
+  }
+
+  /** Formats a bounded, log-safe preview of certificate hostnames for log messages. */
+  public static String formatHostnamesForLog(ImmutableCollection<String> hostnames) {
+    checkNotNull(hostnames, "hostnames");
+    String preview =
+        hostnames.stream()
+            .limit(MAX_LOGGED_HOSTNAMES)
+            .map(X509Utils::sanitizeHostnameForLog)
+            .collect(joining(", "));
+    return hostnames.size() <= MAX_LOGGED_HOSTNAMES
+        ? "[" + preview + "]"
+        : String.format("[%s, ... (%d total)]", preview, hostnames.size());
+  }
+
+  private static String sanitizeHostnameForLog(String hostname) {
+    String sanitized = hostname.replace('\r', '_').replace('\n', '_');
+    if (sanitized.length() <= MAX_DNS_HOSTNAME_LENGTH) {
+      return sanitized;
+    }
+    return sanitized.substring(0, MAX_DNS_HOSTNAME_LENGTH - 3) + "...";
+  }
+
+  /**
+   * Normalizes and validates a DNS hostname for certificate matching (strict ASCII LDH, at least
+   * two labels, no wildcards, no trailing dot).
+   *
+   * <p>Enforces ASCII-only, no trailing dot, and exact post-canonicalization parity with OpenJDK's
+   * case-insensitive ASCII {@code NameConstraints} matching (OpenJDK's {@code DNSName} preserves
+   * trailing dots and decodes raw non-ASCII {@code IA5String} bytes >= 0x80 as U+FFFD, so stripping
+   * trailing dots or UTS46-rewriting non-ASCII values would bypass {@code excludedSubtrees}).
+   */
+  public static Optional<String> normalizeCertificateHostname(@Nullable String raw) {
     if (raw == null
         || raw.isEmpty()
         || raw.endsWith(".")

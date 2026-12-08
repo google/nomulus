@@ -23,6 +23,7 @@ import static google.registry.util.X509Utils.loadCertificate;
 
 import com.beust.jcommander.Parameter;
 import com.beust.jcommander.Parameters;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.net.InetAddresses;
 import google.registry.flows.TlsCredentials;
 import google.registry.flows.certs.CertificateChecker;
@@ -86,8 +87,13 @@ final class ValidateLoginCredentialsCommand implements Command {
     new TlsCredentials(
             true,
             Optional.ofNullable(clientCertificateHash),
+            // TODO(b/594979720): Validate certificate chain and extract SAN hostnames from
+            // --cert_file.
+            /* clientCertificateChainValidated= */ false,
+            ImmutableSet.of(),
             Optional.ofNullable(InetAddresses.forString(clientIpAddress)),
-            certificateChecker)
+            certificateChecker,
+            clock)
         .validate(registrar, password);
     checkState(
         registrar.isLive(), "Registrar %s has non-live state: %s", clientId, registrar.getState());
