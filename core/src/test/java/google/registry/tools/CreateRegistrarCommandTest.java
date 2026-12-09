@@ -16,13 +16,16 @@ package google.registry.tools;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT2_HASH;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT3;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT3_HASH;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT_HASH;
 import static google.registry.testing.DatabaseHelper.createTlds;
 import static google.registry.testing.DatabaseHelper.newTld;
 import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
+import static java.util.stream.Collectors.joining;
 import static org.joda.money.CurrencyUnit.JPY;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.eq;
@@ -32,6 +35,7 @@ import static org.mockito.Mockito.when;
 
 import com.beust.jcommander.ParameterException;
 import com.google.common.base.VerifyException;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
@@ -44,6 +48,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import org.joda.money.CurrencyUnit;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
@@ -99,6 +104,8 @@ class CreateRegistrarCommandTest extends CommandTestCase<CreateRegistrarCommand>
     assertThat(registrar.getAllowedTlds()).isEmpty();
     assertThat(registrar.getIpAddressAllowList()).isEmpty();
     assertThat(registrar.getClientCertificateHash()).isEmpty();
+    assertThat(registrar.getAllowedEppClientCertificateHostnames()).isEmpty();
+    assertThat(registrar.getRevokedClientCertificateHashes()).isEmpty();
     assertThat(registrar.getPhonePasscode()).isEqualTo("01234");
     assertThat(registrar.getCreationTime()).isIn(Range.closed(before, after));
     assertThat(registrar.getLastUpdateTime()).isEqualTo(registrar.getCreationTime());
@@ -1837,5 +1844,161 @@ class CreateRegistrarCommandTest extends CommandTestCase<CreateRegistrarCommand>
     assertThat(thrown)
         .hasMessageThat()
         .isEqualTo("--rotate_primary_cert cannot be set by create_registrar command.");
+  }
+
+  @Test
+  void testSuccess_allowedEppClientCertHostnamesFlag() throws Exception {
+    runCreateRegistrarForced(
+        "--allowed_epp_client_cert_hostnames=EPP.Example.TLD.,epp.みんな,epp.example.tld");
+
+    Optional<Registrar> registrar = Registrar.loadByRegistrarId("clientz");
+    assertThat(registrar).isPresent();
+    assertThat(registrar.get().getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld", "epp.xn--q9jyb4c")
+        .inOrder();
+  }
+
+  @Test
+  void testSuccess_allowedEppClientCertHostnamesEmptyFlag() throws Exception {
+    runCreateRegistrarForced("--allowed_epp_client_cert_hostnames=");
+
+    Optional<Registrar> registrar = Registrar.loadByRegistrarId("clientz");
+    assertThat(registrar).isPresent();
+    assertThat(registrar.get().getAllowedEppClientCertificateHostnames()).isEmpty();
+  }
+
+  @Test
+  void testFailure_invalidAllowedEppClientCertHostname() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runCreateRegistrarForced("--allowed_epp_client_cert_hostnames=*.example.tld"));
+    assertThat(thrown).hasMessageThat().contains("*.example.tld");
+    assertThat(Registrar.loadByRegistrarId("clientz")).isEmpty();
+    verifyNoInteractions(connection);
+  }
+
+  @Test
+  void testSuccess_maxAllowedEppClientCertHostnamesAndRevokedCertHashesWithCertFile()
+      throws Exception {
+    fakeClock.setTo(Instant.parse("2020-11-01T00:00:00Z"));
+    runCreateRegistrarForced(
+        "--cert_file=" + getCertFilename(SAMPLE_CERT3),
+        "--allowed_epp_client_cert_hostnames=" + generateHostnames(20),
+        "--revoked_cert_hashes=" + generateHashes(20));
+
+    Optional<Registrar> registrar = Registrar.loadByRegistrarId("clientz");
+    assertThat(registrar).isPresent();
+    assertThat(registrar.get().getClientCertificateHash()).hasValue(SAMPLE_CERT3_HASH);
+    assertThat(registrar.get().getAllowedEppClientCertificateHostnames()).hasSize(20);
+    assertThat(registrar.get().getRevokedClientCertificateHashes()).hasSize(20);
+  }
+
+  @Test
+  void testFailure_tooManyAllowedEppClientCertHostnames() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCreateRegistrarForced(
+                    "--allowed_epp_client_cert_hostnames=" + generateHostnames(21)));
+    assertThat(thrown)
+        .hasMessageThat()
+        .contains("At most 20 EPP client certificate hostnames may be configured");
+    assertThat(Registrar.loadByRegistrarId("clientz")).isEmpty();
+    verifyNoInteractions(connection);
+  }
+
+  @Test
+  void testSuccess_revokedCertHashesFlag() throws Exception {
+    runCreateRegistrarForced(
+        "--revoked_cert_hashes="
+            + SAMPLE_CERT_HASH
+            + ","
+            + SAMPLE_CERT2_HASH
+            + ","
+            + SAMPLE_CERT_HASH);
+
+    Optional<Registrar> registrar = Registrar.loadByRegistrarId("clientz");
+    assertThat(registrar).isPresent();
+    assertThat(registrar.get().getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH)
+        .inOrder();
+  }
+
+  @Test
+  void testSuccess_revokedCertHashesEmptyFlag() throws Exception {
+    runCreateRegistrarForced("--revoked_cert_hashes=");
+
+    Optional<Registrar> registrar = Registrar.loadByRegistrarId("clientz");
+    assertThat(registrar).isPresent();
+    assertThat(registrar.get().getRevokedClientCertificateHashes()).isEmpty();
+  }
+
+  @Test
+  void testFailure_invalidRevokedCertHash() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runCreateRegistrarForced("--revoked_cert_hashes=not-a-valid-hash"));
+    assertThat(thrown).hasMessageThat().contains("Invalid base64 SHA-256 certificate hash");
+    assertThat(Registrar.loadByRegistrarId("clientz")).isEmpty();
+    verifyNoInteractions(connection);
+  }
+
+  @Test
+  void testFailure_paddedRevokedCertHash() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runCreateRegistrarForced("--revoked_cert_hashes=" + SAMPLE_CERT_HASH + "="));
+    assertThat(thrown).hasMessageThat().contains("Invalid base64 SHA-256 certificate hash");
+    assertThat(Registrar.loadByRegistrarId("clientz")).isEmpty();
+    verifyNoInteractions(connection);
+  }
+
+  @Test
+  void testFailure_tooManyRevokedCertHashes() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runCreateRegistrarForced("--revoked_cert_hashes=" + generateHashes(21)));
+    assertThat(thrown)
+        .hasMessageThat()
+        .contains("At most 20 revoked client certificates may be configured");
+    assertThat(Registrar.loadByRegistrarId("clientz")).isEmpty();
+    verifyNoInteractions(connection);
+  }
+
+  private void runCreateRegistrarForced(String... extraArgs) throws Exception {
+    runCommandForced(
+        new ImmutableList.Builder<String>()
+            .add(
+                "--name=blobio",
+                "--password=some_password",
+                "--registrar_type=REAL",
+                "--iana_id=8",
+                "--passcode=01234",
+                "--icann_referral_email=foo@bar.test",
+                "--street=\"123 Fake St\"",
+                "--city Fakington",
+                "--state MA",
+                "--zip 00351",
+                "--cc US")
+            .add(extraArgs)
+            .add("clientz")
+            .build());
+  }
+
+  private static String generateHostnames(int count) {
+    return IntStream.range(0, count)
+        .mapToObj(i -> String.format("epp%02d.example.tld", i))
+        .collect(joining(","));
+  }
+
+  private static String generateHashes(int count) {
+    return IntStream.range(0, count)
+        .mapToObj(i -> (char) ('A' + i) + SAMPLE_CERT_HASH.substring(1))
+        .collect(joining(","));
   }
 }

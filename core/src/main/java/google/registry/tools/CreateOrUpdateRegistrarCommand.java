@@ -147,6 +147,24 @@ abstract class CreateOrUpdateRegistrarCommand extends MutatingCommand {
       validateWith = InputFile.class)
   Path failoverClientCertificateFilename;
 
+  @Nullable
+  @Parameter(
+      names = "--allowed_epp_client_cert_hostnames",
+      description =
+          "Comma-delimited list of allowed EPP client certificate hostnames. Replaces any existing"
+              + " hostnames on update; an empty string clears the list.",
+      listConverter = StringListParameter.class)
+  private List<String> allowedEppClientCertHostnames;
+
+  @Nullable
+  @Parameter(
+      names = "--revoked_cert_hashes",
+      description =
+          "Comma-delimited list of revoked client certificate SHA-256 hashes (unpadded base64)."
+              + " Replaces any existing hashes on update; an empty string clears the list.",
+      listConverter = StringListParameter.class)
+  private List<String> revokedCertHashes;
+
   @Parameter(
       names = "--ip_allow_list",
       description = "Comma-delimited list of IP ranges. An empty string clears the allow list.",
@@ -359,6 +377,12 @@ abstract class CreateOrUpdateRegistrarCommand extends MutatingCommand {
           certificateChecker.validateCertificate(asciiCert);
         }
         builder.setFailoverClientCertificate(asciiCert, now);
+      }
+      if (allowedEppClientCertHostnames != null) {
+        builder.setAllowedEppClientCertificateHostnames(allowedEppClientCertHostnames);
+      }
+      if (revokedCertHashes != null) {
+        builder.setRevokedClientCertificateHashes(revokedCertHashes);
       }
       Optional.ofNullable(ianaId).ifPresent(i -> builder.setIanaIdentifier(i.orElse(null)));
       Optional.ofNullable(poNumber).ifPresent(builder::setPoNumber);
