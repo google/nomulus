@@ -15,6 +15,7 @@
 package google.registry.tools.server;
 
 import static com.google.common.base.Strings.emptyToNull;
+import static google.registry.request.RequestParameters.extractBooleanParameter;
 import static google.registry.request.RequestParameters.extractIntParameter;
 import static google.registry.request.RequestParameters.extractOptionalInstantParameter;
 import static google.registry.request.RequestParameters.extractOptionalIntParameter;
@@ -57,6 +58,12 @@ public class ToolsServerModule {
   static Optional<Boolean> providePrintHeaderRow(HttpServletRequest req) {
     String s = emptyToNull(req.getParameter(ListObjectsAction.PRINT_HEADER_ROW_PARAM));
     return (s == null) ? Optional.empty() : Optional.of(Boolean.parseBoolean(s));
+  }
+
+  @Provides
+  @Parameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)
+  static boolean provideFingerprintOnly(HttpServletRequest req) {
+    return extractBooleanParameter(req, ListRegistrarsAction.FINGERPRINT_ONLY_PARAM);
   }
 
   @Provides

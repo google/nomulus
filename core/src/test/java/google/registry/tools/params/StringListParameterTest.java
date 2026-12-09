@@ -15,7 +15,9 @@
 package google.registry.tools.params;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.beust.jcommander.ParameterException;
 import org.junit.jupiter.api.Test;
 
 /** Tests for {@link StringListParameter}. */
@@ -41,5 +43,22 @@ public class StringListParameterTest {
   @Test
   void testEntirelyEmpty() {
     assertThat(instance.convert("")).isEmpty();
+  }
+
+  @Test
+  void testStrict_rejectsEmptyElementsExceptWhenEntirelyEmpty() {
+    StringListParameter.Strict strict = new StringListParameter.Strict();
+    assertThat(strict.convert("")).isEmpty();
+    assertThat(strict.convert("foo, bar")).containsExactly("foo", "bar").inOrder();
+    strict.validate("--flag", "");
+    strict.validate("--flag", "foo, bar");
+    for (String invalid : new String[] {" ", ",", " , ", "foo,", "foo,,bar"}) {
+      assertThrows(IllegalArgumentException.class, () -> strict.convert(invalid));
+      ParameterException thrown =
+          assertThrows(ParameterException.class, () -> strict.validate("--flag", invalid));
+      assertThat(thrown)
+          .hasMessageThat()
+          .contains("--flag=" + invalid + " Must be empty or a comma-delimited list");
+    }
   }
 }

@@ -15,9 +15,13 @@
 package google.registry.tools;
 
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT_HASH;
+import static google.registry.testing.DatabaseHelper.loadRegistrar;
+import static google.registry.testing.DatabaseHelper.persistResource;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.beust.jcommander.ParameterException;
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
 
 /** Unit tests for {@link GetRegistrarCommand}. */
@@ -33,6 +37,27 @@ class GetRegistrarCommandTest extends CommandTestCase<GetRegistrarCommand> {
   void testSuccess_multipleArguments() throws Exception {
     // Registrars are created by JpaTransactionManagerExtension.
     runCommand("NewRegistrar", "TheRegistrar");
+  }
+
+  @Test
+  void testSuccess_includesPopulatedCertHostnamesAndRevokedHashes() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(
+                ImmutableList.of("epp1.example.tld", "epp2.example.tld"))
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand("NewRegistrar");
+    assertInStdout("allowedEppClientCertificateHostnames=[epp1.example.tld, epp2.example.tld]");
+    assertInStdout("revokedClientCertificateHashes=[" + SAMPLE_CERT_HASH + "]");
+  }
+
+  @Test
+  void testSuccess_includesEmptyCertHostnamesAndRevokedHashes() throws Exception {
+    runCommand("TheRegistrar");
+    assertInStdout("allowedEppClientCertificateHostnames=[]");
+    assertInStdout("revokedClientCertificateHashes=[]");
   }
 
   @Test
