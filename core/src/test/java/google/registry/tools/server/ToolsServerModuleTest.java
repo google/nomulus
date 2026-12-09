@@ -56,4 +56,30 @@ public class ToolsServerModuleTest {
             BadRequestException.class, () -> ToolsServerModule.provideDeletionTime(request));
     assertThat(thrown).hasMessageThat().contains("Bad ISO 8601 timestamp: activeOrDeletedSince");
   }
+
+  @Test
+  void testProvideFingerprintOnly_true() {
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("true");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isTrue();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("TRUE");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isTrue();
+  }
+
+  @Test
+  void testProvideFingerprintOnly_falseOrAbsentOrInvalid() {
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn(null);
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("false");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("FALSE");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn(" true ");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("1");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn("invalid");
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+  }
 }
