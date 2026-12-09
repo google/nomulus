@@ -42,4 +42,16 @@ public class StringListParameterTest {
   void testEntirelyEmpty() {
     assertThat(instance.convert("")).isEmpty();
   }
+
+  @Test
+  void testStrict_preservesEmptyElementsExceptWhenEntirelyEmpty() {
+    StringListParameter.Strict strict = new StringListParameter.Strict();
+    assertThat(strict.convert("")).isEmpty();
+    assertThat(strict.convert("foo, bar")).containsExactly("foo", "bar").inOrder();
+    assertThat(strict.convert(" ")).containsExactly("");
+    assertThat(strict.convert(",")).containsExactly("", "");
+    assertThat(strict.convert(" , ")).containsExactly("", "");
+    assertThat(strict.convert("foo,")).containsExactly("foo", "").inOrder();
+    assertThat(strict.convert("foo,,bar")).containsExactly("foo", "", "bar").inOrder();
+  }
 }

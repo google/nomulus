@@ -147,6 +147,37 @@ abstract class CreateOrUpdateRegistrarCommand extends MutatingCommand {
       validateWith = InputFile.class)
   Path failoverClientCertificateFilename;
 
+  @Nullable
+  @Parameter(
+      names = "--allowed_epp_client_cert_hostnames",
+      description =
+          "Comma-delimited list of allowed EPP client certificate hostnames (takes effect once"
+              + " ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH is active). Replaces any existing hostnames"
+              + " on update; an empty string clears the list.",
+      listConverter = StringListParameter.class)
+  private List<String> allowedEppClientCertHostnames;
+
+  @Nullable
+  @Parameter(
+      names = "--revoked_cert_hashes",
+      description =
+          "Comma-delimited list of revoked client certificate SHA-256 hashes (unpadded standard"
+              + " base64 of the DER-encoded X.509 certificate, as produced by nomulus"
+              + " hash_certificate). Replaces any existing hashes on update; an empty string clears"
+              + " the list.",
+      listConverter = StringListParameter.Strict.class)
+  private List<String> revokedCertHashes;
+
+  @Nullable
+  @Parameter(
+      names = "--add_revoked_cert_hashes",
+      description =
+          "Comma-delimited list of revoked client certificate SHA-256 hashes (unpadded standard"
+              + " base64 of the DER-encoded X.509 certificate, as produced by nomulus"
+              + " hash_certificate) to add to any existing revoked hashes.",
+      listConverter = StringListParameter.Strict.class)
+  private List<String> addRevokedCertHashes;
+
   @Parameter(
       names = "--ip_allow_list",
       description = "Comma-delimited list of IP ranges. An empty string clears the allow list.",
@@ -360,6 +391,10 @@ abstract class CreateOrUpdateRegistrarCommand extends MutatingCommand {
         }
         builder.setFailoverClientCertificate(asciiCert, now);
       }
+      if (allowedEppClientCertHostnames != null) {
+        builder.setAllowedEppClientCertificateHostnames(allowedEppClientCertHostnames);
+      }
+      updateRevokedClientCertificateHashes(builder, oldRegistrar);
       Optional.ofNullable(ianaId).ifPresent(i -> builder.setIanaIdentifier(i.orElse(null)));
       Optional.ofNullable(poNumber).ifPresent(builder::setPoNumber);
       if (billingAccountMap != null) {
@@ -436,5 +471,28 @@ abstract class CreateOrUpdateRegistrarCommand extends MutatingCommand {
 
       stageEntityChange(oldRegistrar, newRegistrar);
     }
+  }
+
+  private void updateRevokedClientCertificateHashes(
+      Registrar.Builder builder, @Nullable Registrar oldRegistrar) {
+    if (revokedCertHashes == null && addRevokedCertHashes == null) {
+      return;
+    }
+    checkArgument(
+        revokedCertHashes == null || addRevokedCertHashes == null,
+        "Can't specify both --revoked_cert_hashes and --add_revoked_cert_hashes");
+    if (revokedCertHashes != null) {
+      builder.setRevokedClientCertificateHashes(revokedCertHashes);
+      return;
+    }
+    checkArgument(
+        !addRevokedCertHashes.isEmpty(),
+        "--add_revoked_cert_hashes must specify at least one certificate hash");
+    ImmutableSet.Builder<String> updatedRevokedHashes = new ImmutableSet.Builder<>();
+    if (oldRegistrar != null) {
+      updatedRevokedHashes.addAll(oldRegistrar.getRevokedClientCertificateHashes());
+    }
+    updatedRevokedHashes.addAll(addRevokedCertHashes);
+    builder.setRevokedClientCertificateHashes(updatedRevokedHashes.build());
   }
 }

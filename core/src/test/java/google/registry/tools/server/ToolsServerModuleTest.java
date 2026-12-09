@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableMap;
 import google.registry.request.HttpException.BadRequestException;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
@@ -55,5 +56,31 @@ public class ToolsServerModuleTest {
         assertThrows(
             BadRequestException.class, () -> ToolsServerModule.provideDeletionTime(request));
     assertThat(thrown).hasMessageThat().contains("Bad ISO 8601 timestamp: activeOrDeletedSince");
+  }
+
+  @Test
+  void testProvideFingerprintOnly_trueAndValuelessParam() {
+    for (String value : new String[] {"true", "TRUE", ""}) {
+      when(request.getParameterMap())
+          .thenReturn(
+              ImmutableMap.of(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM, new String[] {value}));
+      when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn(value);
+      assertThat(ToolsServerModule.provideFingerprintOnly(request)).isTrue();
+    }
+  }
+
+  @Test
+  void testProvideFingerprintOnly_falseOrAbsent() {
+    when(request.getParameterMap()).thenReturn(ImmutableMap.of());
+    when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn(null);
+    assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+
+    for (String value : new String[] {"false", "FALSE"}) {
+      when(request.getParameterMap())
+          .thenReturn(
+              ImmutableMap.of(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM, new String[] {value}));
+      when(request.getParameter(ListRegistrarsAction.FINGERPRINT_ONLY_PARAM)).thenReturn(value);
+      assertThat(ToolsServerModule.provideFingerprintOnly(request)).isFalse();
+    }
   }
 }
