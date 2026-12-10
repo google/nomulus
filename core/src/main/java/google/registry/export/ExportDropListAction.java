@@ -16,8 +16,7 @@ package google.registry.export;
 
 import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static google.registry.flows.domain.DomainFlowUtils.wasDeletedDuringAddGracePeriod;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.model.tld.Tlds.getTldEntities;
 import static google.registry.model.tld.Tlds.getTldEntitiesOfType;
 import static google.registry.persistence.PersistenceModule.TransactionIsolationLevel.TRANSACTION_REPEATABLE_READ;
@@ -25,11 +24,11 @@ import static google.registry.persistence.transaction.JpaTransactionManager.setQ
 import static google.registry.persistence.transaction.TransactionManagerFactory.replicaTm;
 import static google.registry.request.Action.Method.POST;
 import static google.registry.util.DateTimeUtils.END_INSTANT;
+import static google.registry.util.DateTimeUtils.formatInstant;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.function.Function.identity;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
 import com.google.common.net.MediaType;
 import google.registry.config.RegistryConfig.Config;
@@ -42,15 +41,15 @@ import google.registry.storage.drive.DriveConnection;
 import google.registry.util.Clock;
 import google.registry.util.RegistryEnvironment;
 import jakarta.inject.Inject;
+import jakarta.persistence.Query;
 import jakarta.persistence.Tuple;
-import jakarta.persistence.TypedQuery;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
 
@@ -78,25 +77,45 @@ public class ExportDropListAction implements Runnable {
   // shortens the REPEATABLE READ snapshot hold time on the read replica.
   private static final int QUERY_FETCH_SIZE = 1000;
 
-  private static final String SELECT_DROP_LIST_DOMAINS_STATEMENT =
-      """
-      SELECT d.domainName AS domainName,
-             d.tld AS tld,
-             d.creationTime.creationTime AS creationTime,
-             d.deletionTime AS deletionTime
-      FROM Domain d
-      WHERE d.tld IN :xapTlds
-      AND d.deletionTime > :xapWindowStart
-      AND d.deletionTime < :endOfTime
-      AND NOT EXISTS (
-        SELECT 1 FROM Domain d2
-        WHERE d2.domainName = d.domainName
-        AND (d2.deletionTime > d.deletionTime
-          OR (d2.deletionTime = d.deletionTime
-            AND d2.creationTime.creationTime > d.creationTime.creationTime))
-      )
-      ORDER BY d.domainName
-      """;
+  // Inline END_INSTANT as a SQL timestamp literal (instead of a bind parameter) so PostgreSQL's
+  // planner can prove the partial index predicate on domain_no_duplicate_active and exclude the
+  // active-domain MCV on Domain.deletion_time even under generic prepared-statement plans.
+  private static final String END_INSTANT_SQL_LITERAL =
+      String.format("CAST('%s' AS timestamp with time zone)", formatInstant(END_INSTANT));
+
+  // Select the single newest row per domain_name inside (xapWindowStart, END_INSTANT) via
+  // DISTINCT ON before applying the Add Grace Period (AGP) filter and checking for an active row.
+  // Keeping DISTINCT ON ahead of the AGP filter ensures a newer AGP-deleted row still supersedes
+  // an earlier XAP drop, while filtering AGP deletes in SQL avoids quadratic per-domain anti-joins
+  // and keeps AGP churn out of JDBC transfers and JVM heap.
+  static final String SELECT_DROP_LIST_DOMAINS_STATEMENT =
+      String.format(
+          """
+          SELECT latest.domain_name,
+                 latest.tld,
+                 latest.deletion_time
+          FROM (
+            SELECT DISTINCT ON (d.domain_name)
+                   d.domain_name,
+                   d.tld,
+                   d.creation_time,
+                   d.deletion_time
+            FROM "Domain" d
+            WHERE d.tld IN (:xapTlds)
+              AND d.deletion_time > :xapWindowStart
+              AND d.deletion_time < %1$s
+            ORDER BY d.domain_name, d.deletion_time DESC, d.creation_time DESC
+          ) latest
+          JOIN "Tld" t ON t.tld_name = latest.tld
+          WHERE latest.deletion_time - latest.creation_time > t.add_grace_period_length
+            AND NOT EXISTS (
+              SELECT 1 FROM "Domain" d2
+              WHERE d2.domain_name = latest.domain_name
+                AND d2.deletion_time = %1$s
+            )
+          ORDER BY latest.domain_name
+          """,
+          END_INSTANT_SQL_LITERAL);
 
   private record DropListEntry(String domainName, String tld, Instant deletionTime) {}
 
@@ -122,16 +141,16 @@ public class ExportDropListAction implements Runnable {
     }
 
     Instant now = clock.now();
-    ImmutableMap<String, Tld> xapTlds =
+    ImmutableSet<String> xapTlds =
         (RegistryEnvironment.get() == RegistryEnvironment.PRODUCTION
                 ? getTldEntitiesOfType(TldType.REAL)
                 : getTldEntities())
             .stream()
                 .filter(
                     tld -> tld.getExpiryAccessPeriodModeAt(now) == ExpiryAccessPeriodMode.ENABLED)
-                .collect(toImmutableMap(Tld::getTldStr, identity()));
-    logger.atInfo().log(
-        "Exporting domain drop list for TLDs with XAP enabled: %s", xapTlds.keySet());
+                .map(Tld::getTldStr)
+                .collect(toImmutableSet());
+    logger.atInfo().log("Exporting domain drop list for TLDs with XAP enabled: %s", xapTlds);
 
     if (xapTlds.isEmpty()) {
       logger.atInfo().log("No TLDs found with XAP enabled.");
@@ -142,36 +161,29 @@ public class ExportDropListAction implements Runnable {
     Instant xapWindowStart = now.minus(domainExpiryAccessPeriodTotalLength);
     // Any database transaction failures will throw an unchecked PersistenceException, causing
     // RequestHandler to set HTTP 500 so Cloud Tasks can retry the task on retryable-cron-tasks.
-    List<Tuple> queryResults =
+    ImmutableList<DropListEntry> dropListEntries =
         replicaTm()
             .transact(
                 TRANSACTION_REPEATABLE_READ,
                 () -> {
-                  TypedQuery<Tuple> query =
+                  Query query =
                       replicaTm()
-                          .query(SELECT_DROP_LIST_DOMAINS_STATEMENT, Tuple.class)
-                          .setParameter("xapTlds", xapTlds.keySet())
-                          .setParameter("xapWindowStart", xapWindowStart)
-                          .setParameter("endOfTime", END_INSTANT);
+                          .getEntityManager()
+                          .createNativeQuery(SELECT_DROP_LIST_DOMAINS_STATEMENT, Tuple.class)
+                          .setParameter("xapTlds", xapTlds)
+                          .setParameter("xapWindowStart", xapWindowStart);
                   setQueryFetchSize(query, QUERY_FETCH_SIZE);
-                  return query.getResultList();
+                  try (Stream<?> rows = query.getResultStream()) {
+                    return rows.map(Tuple.class::cast)
+                        .map(
+                            row ->
+                                new DropListEntry(
+                                    row.get("domain_name", String.class),
+                                    row.get("tld", String.class),
+                                    row.get("deletion_time", Instant.class)))
+                        .collect(toImmutableList());
+                  }
                 });
-
-    ImmutableList<DropListEntry> dropListEntries =
-        queryResults.stream()
-            .filter(
-                row ->
-                    !wasDeletedDuringAddGracePeriod(
-                        row.get("creationTime", Instant.class),
-                        row.get("deletionTime", Instant.class),
-                        xapTlds.get(row.get("tld", String.class))))
-            .map(
-                row ->
-                    new DropListEntry(
-                        row.get("domainName", String.class),
-                        row.get("tld", String.class),
-                        row.get("deletionTime", Instant.class)))
-            .collect(toImmutableList());
 
     exportToDrive(createCsv(dropListEntries));
   }
