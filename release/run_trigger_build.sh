@@ -23,13 +23,14 @@
 # before promoting them.
 #
 # Usage:
-#   run_trigger_build.sh <trigger> <commit_sha> <tag_name>
-#     Runs <trigger> at <commit_sha>, a full commit SHA of 40 lowercase hex
-#     digits, with TAG_NAME=<tag_name>, then checks its status every 30 seconds
-#     until the build ends. Succeeds if the build succeeds. Fails if the build
-#     fails, or if its status can't be read 10 times in a row.
+#   run_trigger_build.sh <trigger> <commit_sha> <tag_name> <project_id>
+#     Runs <trigger> in <project_id> at <commit_sha>, a full commit SHA of 40
+#     lowercase hex digits, with TAG_NAME=<tag_name>, then checks its status
+#     every 30 seconds until the build ends. Succeeds if the build succeeds.
+#     Fails if the build fails, or if its status can't be read 10 times in a
+#     row.
 
-set -e
+set -euo pipefail
 
 # The region of the triggers, and so of their builds.
 readonly REGION=global
@@ -42,14 +43,15 @@ readonly MAX_FAILED_CHECKS=10
 usage() {
   cat >&2 <<EOF
 Usage:
-  $0 <trigger> <commit_sha> <tag_name>
+  $0 <trigger> <commit_sha> <tag_name> <project_id>
 EOF
   exit 1
 }
 
 # Prints a field of a build, e.g. status or logUrl.
 describe_build() {
-  gcloud builds describe "$1" --region="${REGION}" --format="value($2)"
+  gcloud builds describe "$1" --project="${project_id}" --region="${REGION}" \
+    --format="value($2)"
 }
 
 # Prints the URL of a build's log, for the caller's log.
@@ -101,10 +103,11 @@ wait_for_build() {
   done
 }
 
-(( $# == 3 )) || usage
+(( $# == 4 )) || usage
 trigger="$1"
 commit_sha="$2"
 tag_name="$3"
+project_id="$4"
 
 if [[ -z "${trigger}" ]]; then
   echo "<trigger> must not be empty." >&2
@@ -119,9 +122,14 @@ if [[ -z "${tag_name}" ]]; then
   echo "<tag_name> must not be empty." >&2
   exit 1
 fi
+if [[ -z "${project_id}" ]]; then
+  echo "<project_id> must not be empty." >&2
+  exit 1
+fi
 
-build_id="$(gcloud builds triggers run "${trigger}" --region="${REGION}" \
-  --sha="${commit_sha}" --substitutions="TAG_NAME=${tag_name}" \
+build_id="$(gcloud builds triggers run "${trigger}" --project="${project_id}" \
+  --region="${REGION}" --sha="${commit_sha}" \
+  --substitutions="TAG_NAME=${tag_name}" \
   --format='value(metadata.build.id)')"
 if [[ -z "${build_id}" ]]; then
   echo "Trigger ${trigger} returned no build ID." >&2

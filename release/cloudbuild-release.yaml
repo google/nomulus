@@ -345,13 +345,13 @@ steps:
     if [[ "$TAG_NAME" =~ ^nomulus-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
       echo "Tag format matches a nomulus release. Triggering nomulus build..."
       gcloud builds submit . --config=release/cloudbuild-nomulus.yaml --substitutions="TAG_NAME=$TAG_NAME"
-      bash ./release/run_trigger_build.sh nomulus-images "$$COMMIT_SHA" "$TAG_NAME"
+      bash ./release/run_trigger_build.sh nomulus-images "$$COMMIT_SHA" "$TAG_NAME" "$PROJECT_ID"
       echo "Promoting and signing nomulus release artifacts..."
       bash ./release/promote_artifacts.sh "nomulus" "$TAG_NAME" "$PROJECT_ID"
     # Check for a proxy release tag (e.g., "proxy-v1.2.3")
     elif [[ "$TAG_NAME" =~ ^proxy-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
       echo "Tag format matches a proxy release. Triggering proxy build..."
-      bash ./release/run_trigger_build.sh proxy-images "$$COMMIT_SHA" "$TAG_NAME"
+      bash ./release/run_trigger_build.sh proxy-images "$$COMMIT_SHA" "$TAG_NAME" "$PROJECT_ID"
       echo "Promoting and signing proxy release artifacts..."
       bash ./release/promote_artifacts.sh "proxy" "$TAG_NAME" "$PROJECT_ID"
     else
@@ -412,6 +412,7 @@ steps:
         gcloud auth activate-service-account --key-file=tool-credential.json
         ./release/run_beam_smoketest.sh "$TAG_NAME" "$PROJECT_ID" "$_TEST_PROJECT"
       fi
-timeout: 5400s
+# Accommodates sequential cloudbuild-nomulus, trigger image build, and BEAM smoke test.
+timeout: 9000s
 options:
   machineType: 'E2_HIGHCPU_32'

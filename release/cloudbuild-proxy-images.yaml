@@ -68,3 +68,4 @@ artifacts:
 timeout: 3600s
 options:
   machineType: 'E2_HIGHCPU_32'
+  requestedVerifyOption: VERIFIED
