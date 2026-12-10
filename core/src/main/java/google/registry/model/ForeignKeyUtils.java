@@ -157,6 +157,9 @@ public final class ForeignKeyUtils {
   /** Method to load the most recent {@link EppResource}s for the given foreign keys. */
   public static <E extends EppResource> ImmutableMap<String, E> loadMostRecentResourceObjects(
       Class<E> clazz, Collection<String> foreignKeys, boolean useReplicaTm) {
+    if (foreignKeys.isEmpty()) {
+      return ImmutableMap.of();
+    }
     String fkProperty = RESOURCE_TYPE_TO_FK_PROPERTY.get(clazz);
     JpaTransactionManager tmToUse = useReplicaTm ? replicaTm() : tm();
     return tmToUse.reTransact(
@@ -170,7 +173,10 @@ public final class ForeignKeyUtils {
                         .replace("%entity%", clazz.getSimpleName()),
                     clazz)
                 .setParameter("fks", foreignKeys)
-                .getResultStream()
+                // Use getResultList() rather than getResultStream() so Hibernate batch-fetches
+                // child collections across all loaded entities before detaching them.
+                .getResultList()
+                .stream()
                 .collect(toImmutableMap(EppResource::getForeignKey, e -> e)));
   }
 

@@ -57,6 +57,7 @@ import static google.registry.testing.DatabaseHelper.persistReservedList;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DomainSubject.assertAboutDomains;
 import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptions;
+import static google.registry.testing.LogsSubject.assertAboutLogs;
 import static google.registry.util.DateTimeUtils.END_INSTANT;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.minusDays;
@@ -82,6 +83,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Ordering;
+import com.google.common.testing.TestLogHandler;
 import google.registry.cache.CacheMetrics;
 import google.registry.cache.MultilayerDomainCache;
 import google.registry.cache.SimplifiedJedisClient;
@@ -195,6 +197,7 @@ import google.registry.tmch.LordnTaskUtils.LordnPhase;
 import google.registry.tmch.SmdrlCsvParser;
 import google.registry.tmch.TmchData;
 import google.registry.tmch.TmchTestData;
+import google.registry.util.JdkLoggerConfig;
 import google.registry.xml.ValidationMode;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -203,6 +206,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 import javax.annotation.Nullable;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
@@ -4833,7 +4837,8 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
           assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
           assertThat(writtenResource.get())
               .isEqualTo(
-                  new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+                  new SimplifiedJedisClient.JedisResource<>(
+                      "example.tld", domain, expectedCreateTime.plus(Duration.ofMinutes(15))));
           assertThat(writtenResource.get().value().getCreationTime()).isEqualTo(expectedCreateTime);
           assertThat(writtenResource.get().value().getUpdateTimestamp().getTimestamp())
               .isEqualTo(expectedCreateTime);
@@ -4858,7 +4863,9 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
           Domain domain = reloadResourceByForeignKey();
           assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
           verify(mockJedisClient)
-              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+              .set(
+                  new SimplifiedJedisClient.JedisResource<>(
+                      "example.tld", domain, exactDeletionTime.plus(Duration.ofMinutes(15))));
         });
   }
 
@@ -4940,7 +4947,9 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
           verify(mockJedisClient)
               .set(
                   new SimplifiedJedisClient.JedisResource<>(
-                      "example.tld", persistedDomain, END_INSTANT));
+                      "example.tld",
+                      persistedDomain,
+                      persistedDomain.getCreationTime().plus(Duration.ofMinutes(15))));
 
           // Same warm cache instance immediately sees the newly committed active domain
           Optional<Domain> domainAfter = warmCache.loadByDomainNameIncludingDeleted("example.tld");
@@ -5015,7 +5024,9 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
     doSuccessfulTest();
     Domain domain = reloadResourceByForeignKey();
     verify(mockJedisClient)
-        .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+        .set(
+            new SimplifiedJedisClient.JedisResource<>(
+                "example.tld", domain, domain.getCreationTime().plus(Duration.ofMinutes(15))));
   }
 
   @Test
@@ -5042,7 +5053,11 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
           doSuccessfulTest();
           Domain domain = reloadResourceByForeignKey();
           verify(mockJedisClient)
-              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
+              .set(
+                  new SimplifiedJedisClient.JedisResource<>(
+                      "example.tld",
+                      domain,
+                      domain.getCreationTime().plus(Duration.ofMinutes(15))));
         });
   }
 
@@ -5067,21 +5082,37 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
   void testSuccess_reRegisterXapDomain_valkeyFailureDoesNotAbortFlow() throws Exception {
     SimplifiedJedisClient mockJedisClient = mock(SimplifiedJedisClient.class);
     doThrow(new RuntimeException("Valkey unavailable")).when(mockJedisClient).set(any());
-    runWithXapConfig(
-        Optional.of(mockJedisClient),
-        () -> {
-          persistHosts();
-          Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
-          setXapForTld("tld", deletionTime);
+    TestLogHandler domainCreateLogHandler = new TestLogHandler();
+    JdkLoggerConfig domainCreateLogger = JdkLoggerConfig.getConfig(DomainCreateFlow.class);
+    domainCreateLogger.addHandler(domainCreateLogHandler);
+    try {
+      runWithXapConfig(
+          Optional.of(mockJedisClient),
+          () -> {
+            persistHosts();
+            Instant deletionTime = Instant.parse("1999-04-03T21:00:00.0Z");
+            setXapForTld("tld", deletionTime);
 
-          setEppInputForXapCreate();
-          clock.advanceOneMilli();
-          runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
+            setEppInputForXapCreate();
+            clock.advanceOneMilli();
+            runFlowAssertResponse(loadFile("domain_create_response_xap_fee.xml"));
 
-          Domain domain = reloadResourceByForeignKey();
-          assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
-          verify(mockJedisClient)
-              .set(new SimplifiedJedisClient.JedisResource<>("example.tld", domain, END_INSTANT));
-        });
+            Domain domain = reloadResourceByForeignKey();
+            assertThat(domain.getDeletionTime()).isEqualTo(END_INSTANT);
+            verify(mockJedisClient)
+                .set(
+                    new SimplifiedJedisClient.JedisResource<>(
+                        "example.tld",
+                        domain,
+                        domain.getCreationTime().plus(Duration.ofMinutes(15))));
+            assertAboutLogs()
+                .that(domainCreateLogHandler)
+                .hasLogAtLevelWithMessage(
+                    Level.WARNING,
+                    "Failed to update Valkey cache for newly created domain example.tld.");
+          });
+    } finally {
+      domainCreateLogger.removeHandler(domainCreateLogHandler);
+    }
   }
 }
