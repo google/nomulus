@@ -261,18 +261,30 @@ public class SimplifiedJedisClientTest {
         new SimplifiedJedisClient.JedisResource<>("test.tld", domain, explicitTime);
     assertThat(explicitResource.expirationTime()).isEqualTo(explicitTime);
 
-    assertThrows(
-        NullPointerException.class,
-        () -> new SimplifiedJedisClient.JedisResource<>(null, domain, explicitTime));
-    assertThrows(
-        NullPointerException.class,
-        () -> new SimplifiedJedisClient.JedisResource<>("test.tld", null, explicitTime));
-    assertThrows(
-        NullPointerException.class,
-        () -> new SimplifiedJedisClient.JedisResource<>("test.tld", domain, null));
-    assertThrows(
-        NullPointerException.class,
-        () -> new SimplifiedJedisClient.JedisResource<>("test.tld", null));
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> new SimplifiedJedisClient.JedisResource<>(null, domain, explicitTime)))
+        .hasMessageThat()
+        .isEqualTo("Key cannot be null");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> new SimplifiedJedisClient.JedisResource<>("test.tld", null, explicitTime)))
+        .hasMessageThat()
+        .isEqualTo("Value cannot be null");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> new SimplifiedJedisClient.JedisResource<>("test.tld", domain, null)))
+        .hasMessageThat()
+        .isEqualTo("expirationTime cannot be null");
+    assertThat(
+            assertThrows(
+                NullPointerException.class,
+                () -> new SimplifiedJedisClient.JedisResource<>("test.tld", null)))
+        .hasMessageThat()
+        .isEqualTo("Value cannot be null");
   }
 
   @Test

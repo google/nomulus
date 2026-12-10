@@ -15,9 +15,13 @@
 package google.registry.model;
 
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
+import static google.registry.testing.DatabaseHelper.assertDetachedFromEntityManager;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
+import static google.registry.testing.DatabaseHelper.persistDeletedDomain;
+import static google.registry.testing.DatabaseHelper.persistDeletedHost;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.minusDays;
 
@@ -33,6 +37,8 @@ import google.registry.testing.FakeClock;
 import google.registry.testing.TestCacheExtension;
 import java.time.Duration;
 import java.time.Instant;
+import org.hibernate.SessionFactory;
+import org.hibernate.stat.Statistics;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -219,5 +225,107 @@ class ForeignKeyUtilsTest {
                 Domain.class, "boundary.com", START_TIME.plus(Duration.ofDays(3)))
             .orElseThrow();
     assertThat(afterGraceExpiry.getGracePeriods()).isEmpty();
+  }
+
+  @Test
+  void testSuccess_loadMostRecentResourceObjects_multiKeyDomains() {
+    Domain active = persistActiveDomain("active.com");
+    Domain deleted = persistDeletedDomain("deleted.com", minusDays(START_TIME, 1));
+
+    persistDeletedDomain("recreated.com", minusDays(START_TIME, 5));
+    fakeClock.advanceOneMilli();
+    Domain recreatedActive = persistActiveDomain("recreated.com");
+
+    persistDeletedDomain("redeleted.com", minusDays(START_TIME, 20));
+    fakeClock.advanceOneMilli();
+    Domain newerDeleted = persistDeletedDomain("redeleted.com", minusDays(START_TIME, 2));
+
+    ImmutableList<String> keys =
+        ImmutableList.of(
+            "active.com", "deleted.com", "recreated.com", "redeleted.com", "nonexistent.com");
+    ImmutableMap<String, Domain> expected =
+        ImmutableMap.of(
+            "active.com", active,
+            "deleted.com", deleted,
+            "recreated.com", recreatedActive,
+            "redeleted.com", newerDeleted);
+
+    assertThat(ForeignKeyUtils.loadMostRecentResourceObjects(Domain.class, keys, false))
+        .containsExactlyEntriesIn(expected);
+    assertThat(ForeignKeyUtils.loadMostRecentResourceObjects(Domain.class, keys, true))
+        .containsExactlyEntriesIn(expected);
+  }
+
+  @Test
+  void testSuccess_loadMostRecentResourceObjects_multiKeyHosts() {
+    Host active = persistActiveHost("ns1.example.com");
+    Host deleted = persistDeletedHost("ns2.example.com", minusDays(START_TIME, 1));
+    persistDeletedHost("ns3.example.com", minusDays(START_TIME, 5));
+    fakeClock.advanceOneMilli();
+    Host recreated = persistActiveHost("ns3.example.com");
+
+    assertThat(
+            ForeignKeyUtils.loadMostRecentResourceObjects(
+                Host.class,
+                ImmutableList.of(
+                    "ns1.example.com", "ns2.example.com", "ns3.example.com", "ns4.example.com"),
+                false))
+        .containsExactlyEntriesIn(
+            ImmutableMap.of(
+                "ns1.example.com", active,
+                "ns2.example.com", deleted,
+                "ns3.example.com", recreated));
+  }
+
+  @Test
+  void testSuccess_loadMostRecentResourceObjects_emptyKeys_returnsEmptyMap() {
+    assertThat(
+            ForeignKeyUtils.loadMostRecentResourceObjects(Domain.class, ImmutableList.of(), false))
+        .isEmpty();
+  }
+
+  @Test
+  void testSuccess_loadMostRecentResourceObjects_batchesChildCollectionFetches() {
+    ImmutableList<String> domainNames =
+        ImmutableList.of("batch1.com", "batch2.com", "batch3.com", "batch4.com");
+    ImmutableMap.Builder<String, Domain> expectedBuilder = new ImmutableMap.Builder<>();
+    for (String domainName : domainNames) {
+      Domain base = persistActiveDomain(domainName);
+      Domain withGracePeriod =
+          persistResource(
+              base.asBuilder()
+                  .addGracePeriod(
+                      GracePeriod.createWithoutBillingEvent(
+                          GracePeriodStatus.ADD,
+                          base.getRepoId(),
+                          START_TIME.plus(Duration.ofDays(5)),
+                          "TheRegistrar"))
+                  .build());
+      expectedBuilder.put(domainName, withGracePeriod);
+    }
+    ImmutableMap<String, Domain> expected = expectedBuilder.buildOrThrow();
+
+    tm().transact(
+            () -> {
+              Statistics stats =
+                  tm().getEntityManager()
+                      .getEntityManagerFactory()
+                      .unwrap(SessionFactory.class)
+                      .getStatistics();
+              boolean wasEnabled = stats.isStatisticsEnabled();
+              stats.setStatisticsEnabled(true);
+              stats.clear();
+              try {
+                ImmutableMap<String, Domain> loaded =
+                    ForeignKeyUtils.loadMostRecentResourceObjects(Domain.class, domainNames, false);
+                // 1 query for Domain + 3 batched queries for its eager child collections
+                // (DomainHost, GracePeriod, DelegationSignerData), rather than 1 + 3 * N.
+                assertThat(stats.getPrepareStatementCount()).isEqualTo(4);
+                loaded.values().forEach(domain -> assertDetachedFromEntityManager(domain));
+                assertThat(loaded).containsExactlyEntriesIn(expected);
+              } finally {
+                stats.setStatisticsEnabled(wasEnabled);
+              }
+            });
   }
 }

@@ -109,11 +109,26 @@ public class MultilayerDomainCacheTest {
     Domain domain = persistActiveDomain("example.tld");
     assertThat(cache.loadByDomainName("example.tld")).hasValue(domain);
 
-    // This time, we don't populate the remote cache because it's prober data
+    // We don't populate either the remote or local cache because it's prober data.
     verify(jedisClient).get(Domain.class, "example.tld");
     verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.MISS);
-    verifyNoMoreInteractions(jedisClient);
-    verifyNoMoreInteractions(cacheMetrics);
+    verifyNoMoreInteractions(jedisClient, cacheMetrics);
+
+    // A second lookup must not hit localCache (still MISS to DB).
+    clearInvocations(jedisClient, cacheMetrics);
+    assertThat(cache.loadByDomainName("example.tld")).hasValue(domain);
+    verify(jedisClient).get(Domain.class, "example.tld");
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.MISS);
+    verifyNoMoreInteractions(jedisClient, cacheMetrics);
+
+    // Even if a TEST-TLD domain is returned from Valkey, it must not be promoted into localCache.
+    clearInvocations(jedisClient, cacheMetrics);
+    when(jedisClient.get(Domain.class, "example.tld")).thenReturn(Optional.of(domain));
+    assertThat(cache.loadByDomainName("example.tld")).hasValue(domain);
+    assertThat(cache.loadByDomainName("example.tld")).hasValue(domain);
+    verify(jedisClient, times(2)).get(Domain.class, "example.tld");
+    verify(cacheMetrics, times(2)).recordLookup("Domain", CacheMetrics.CacheHitType.REMOTE);
+    verifyNoMoreInteractions(jedisClient, cacheMetrics);
   }
 
   @Test
@@ -255,22 +270,29 @@ public class MultilayerDomainCacheTest {
   }
 
   @Test
-  void testProvideDomainCache_noJedisClient_loadsActiveAndDeletedDomains() {
-    DomainCache dbOnlyCache =
-        CacheModule.provideDomainCache(Optional.empty(), clock, cacheMetrics, XAP_LENGTH);
-    Domain activeDomain = persistActiveDomain("active-db.tld");
-    Domain deletedDomain =
-        persistDeletedDomain("deleted-db.tld", START_TIME.minus(Duration.ofDays(1)));
+  void testLoad_deletionTimeBeyondOneHour_localCacheCappedAtOneHour() {
+    Domain domain = persistDeletedDomain("capped-local.tld", START_TIME.plus(Duration.ofHours(2)));
+    assertThat(cache.loadByDomainName("capped-local.tld")).hasValue(domain);
+    verify(jedisClient).get(Domain.class, "capped-local.tld");
+    verify(jedisClient).set(expectedDomainResource("capped-local.tld", domain));
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.MISS);
 
-    assertThat(dbOnlyCache.loadByDomainName("active-db.tld")).hasValue(activeDomain);
-    assertThat(dbOnlyCache.loadByDomainName("deleted-db.tld")).isEmpty();
-    assertThat(dbOnlyCache.loadByDomainName("nonexistent-db.tld")).isEmpty();
+    // Before 1h cap (+59m < 1h, while deletionTime is still 61m away): hits localCache.
+    clearInvocations(jedisClient, cacheMetrics);
+    clock.advanceBy(Duration.ofMinutes(59));
+    assertThat(cache.loadByDomainName("capped-local.tld")).hasValue(domain);
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.LOCAL);
+    verifyNoMoreInteractions(jedisClient, cacheMetrics);
 
-    assertThat(dbOnlyCache.loadByDomainNameIncludingDeleted("active-db.tld"))
-        .hasValue(activeDomain);
-    assertThat(dbOnlyCache.loadByDomainNameIncludingDeleted("deleted-db.tld"))
-        .hasValue(deletedDomain);
-    assertThat(dbOnlyCache.loadByDomainNameIncludingDeleted("nonexistent-db.tld")).isEmpty();
+    // At 1h cap (+60m, while deletionTime is still 1h away): expires from localCache and hits
+    // Valkey REMOTE.
+    clearInvocations(jedisClient, cacheMetrics);
+    clock.advanceBy(Duration.ofMinutes(1));
+    when(jedisClient.get(Domain.class, "capped-local.tld")).thenReturn(Optional.of(domain));
+    assertThat(cache.loadByDomainName("capped-local.tld")).hasValue(domain);
+    verify(jedisClient).get(Domain.class, "capped-local.tld");
+    verify(cacheMetrics).recordLookup("Domain", CacheMetrics.CacheHitType.REMOTE);
+    verifyNoMoreInteractions(jedisClient, cacheMetrics);
   }
 
   @Test

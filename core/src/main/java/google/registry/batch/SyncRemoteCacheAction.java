@@ -39,11 +39,13 @@ import google.registry.cache.SimplifiedJedisClient;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.model.EppResource;
 import google.registry.model.ForeignKeyUtils;
+import google.registry.model.ForeignKeyUtils.MostRecentResource;
 import google.registry.model.common.Cursor;
 import google.registry.model.domain.Domain;
 import google.registry.model.host.Host;
 import google.registry.model.tld.Tld;
 import google.registry.model.tld.Tlds;
+import google.registry.persistence.VKey;
 import google.registry.request.Action;
 import google.registry.request.Response;
 import google.registry.request.auth.Auth;
@@ -167,28 +169,60 @@ public class SyncRemoteCacheAction implements Runnable {
       return 0;
     }
     logger.atInfo().log("Processing %d domains", domains.size());
+    ImmutableList<Domain> authoritativeDomains = resolveAuthoritativeDomains(domains);
+    processResources(Domain.class, authoritativeDomains, Domain::getDomainName);
+    setNewCursorTime(domains, REMOTE_CACHE_DOMAIN_SYNC);
+    return domains.size();
+  }
+
+  private static ImmutableList<Domain> resolveAuthoritativeDomains(List<Domain> domains) {
     ImmutableSet<String> nonActiveDomainNames =
         domains.stream()
             .filter(domain -> !domain.getDeletionTime().equals(END_INSTANT))
             .map(Domain::getDomainName)
             .collect(toImmutableSet());
-    ImmutableMap<String, Domain> mostRecentDomains =
-        nonActiveDomainNames.isEmpty()
-            ? ImmutableMap.of()
-            : ForeignKeyUtils.loadMostRecentResourceObjects(
-                Domain.class, nonActiveDomainNames, false);
-    ImmutableList<Domain> authoritativeDomains =
-        domains.stream()
-            .collect(
-                toImmutableMap(
-                    Domain::getDomainName,
-                    domain -> mostRecentDomains.getOrDefault(domain.getDomainName(), domain),
-                    (first, second) -> first))
-            .values()
-            .asList();
-    processResources(Domain.class, authoritativeDomains, Domain::getDomainName);
-    setNewCursorTime(domains, REMOTE_CACHE_DOMAIN_SYNC);
-    return domains.size();
+    if (nonActiveDomainNames.isEmpty()) {
+      return ImmutableList.copyOf(domains);
+    }
+    ImmutableMap<String, MostRecentResource> mostRecentByDomainName =
+        ForeignKeyUtils.loadMostRecentResources(Domain.class, nonActiveDomainNames, false);
+    ImmutableMap<String, Domain> domainsByRepoId =
+        domains.stream().collect(toImmutableMap(Domain::getRepoId, Function.identity()));
+    ImmutableSet<VKey<Domain>> missingWinningKeys =
+        mostRecentByDomainName.values().stream()
+            .map(MostRecentResource::repoId)
+            .filter(repoId -> !domainsByRepoId.containsKey(repoId))
+            .map(repoId -> VKey.create(Domain.class, repoId))
+            .collect(toImmutableSet());
+    ImmutableMap<VKey<? extends Domain>, Domain> loadedMissingDomains =
+        missingWinningKeys.isEmpty() ? ImmutableMap.of() : tm().loadByKeys(missingWinningKeys);
+    return domains.stream()
+        .collect(
+            toImmutableMap(
+                Domain::getDomainName,
+                domain ->
+                    resolveAuthoritativeDomain(
+                        domain, mostRecentByDomainName, domainsByRepoId, loadedMissingDomains),
+                (first, second) -> first))
+        .values()
+        .asList();
+  }
+
+  private static Domain resolveAuthoritativeDomain(
+      Domain domain,
+      ImmutableMap<String, MostRecentResource> mostRecentByDomainName,
+      ImmutableMap<String, Domain> domainsByRepoId,
+      ImmutableMap<VKey<? extends Domain>, Domain> loadedMissingDomains) {
+    MostRecentResource mostRecent = mostRecentByDomainName.get(domain.getDomainName());
+    if (mostRecent == null) {
+      return domain;
+    }
+    Domain inBatch = domainsByRepoId.get(mostRecent.repoId());
+    if (inBatch != null) {
+      return inBatch;
+    }
+    return loadedMissingDomains.getOrDefault(
+        VKey.create(Domain.class, mostRecent.repoId()), domain);
   }
 
   private int syncHosts() {
