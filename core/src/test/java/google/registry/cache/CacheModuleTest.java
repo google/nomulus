@@ -80,7 +80,11 @@ class CacheModuleTest {
         persistDeletedDomain("deleted-fallback.tld", START_TIME.minus(Duration.ofDays(2)));
     assertThat(domainCache.loadByDomainName("active-fallback.tld")).hasValue(active);
     assertThat(domainCache.loadByDomainName("deleted-fallback.tld")).isEmpty();
+    assertThat(domainCache.loadByDomainName("nonexistent-fallback.tld")).isEmpty();
+    assertThat(domainCache.loadByDomainNameIncludingDeleted("active-fallback.tld"))
+        .hasValue(active);
     assertThat(domainCache.loadByDomainNameIncludingDeleted("deleted-fallback.tld"))
         .hasValue(deleted);
+    assertThat(domainCache.loadByDomainNameIncludingDeleted("nonexistent-fallback.tld")).isEmpty();
   }
 }

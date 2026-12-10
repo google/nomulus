@@ -78,6 +78,31 @@ class ResourceFlowUtilsTest {
   }
 
   @Test
+  void testVerifyResourceDoesNotExist_atExactStartOfWindow_returnsEmpty() throws Exception {
+    Instant startOfWindow = START_TIME.minus(XAP_LOOKBACK);
+    persistDeletedDomain("start-of-window.tld", startOfWindow);
+
+    Optional<Domain> result =
+        ResourceFlowUtils.verifyResourceDoesNotExist(
+            Domain.class, "start-of-window.tld", START_TIME, XAP_LOOKBACK, "TheRegistrar");
+
+    assertThat(result).isEmpty();
+  }
+
+  @Test
+  void testVerifyResourceDoesNotExist_oneMilliAfterStartOfWindow_returnsDeletedResource()
+      throws Exception {
+    Instant justInsideWindow = START_TIME.minus(XAP_LOOKBACK).plusMillis(1);
+    Domain deletedInWindow = persistDeletedDomain("inside-window.tld", justInsideWindow);
+
+    Optional<Domain> result =
+        ResourceFlowUtils.verifyResourceDoesNotExist(
+            Domain.class, "inside-window.tld", START_TIME, XAP_LOOKBACK, "TheRegistrar");
+
+    assertThat(result).hasValue(deletedInWindow);
+  }
+
+  @Test
   void testVerifyResourceDoesNotExist_oneMilliBeforeDeletion_throws() {
     persistDeletedDomain("pending-delete.tld", START_TIME.plusMillis(1));
 

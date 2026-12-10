@@ -21,6 +21,8 @@ import static google.registry.batch.SyncRemoteCacheAction.SyncStatus.NOT_CONFIGU
 import static google.registry.batch.SyncRemoteCacheAction.SyncStatus.SUCCESS;
 import static google.registry.model.common.Cursor.CursorType.REMOTE_CACHE_DOMAIN_SYNC;
 import static google.registry.model.common.Cursor.CursorType.REMOTE_CACHE_HOST_SYNC;
+import static google.registry.persistence.transaction.TransactionManagerFactory.setJpaTm;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
@@ -33,18 +35,25 @@ import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static jakarta.servlet.http.HttpServletResponse.SC_NO_CONTENT;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import google.registry.cache.SimplifiedJedisClient;
 import google.registry.model.common.Cursor;
 import google.registry.model.domain.Domain;
 import google.registry.model.host.Host;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
+import google.registry.persistence.transaction.JpaTransactionManager;
 import google.registry.testing.DatabaseHelper;
 import google.registry.testing.FakeClock;
 import google.registry.testing.FakeLockHandler;
@@ -435,17 +444,148 @@ class SyncRemoteCacheActionTest {
     Domain resavedOldDeleted =
         persistResource(oldDeleted.asBuilder().setLastEppUpdateTime(t1Del).build());
 
-    action.run();
+    JpaTransactionManager originalTm = tm();
+    JpaTransactionManager spyTm = spy(originalTm);
+    setJpaTm(() -> spyTm);
+    try {
+      action.run();
+    } finally {
+      setJpaTm(() -> originalTm);
+    }
 
     assertThat(response.getStatus()).isEqualTo(SC_OK);
     assertThat(response.getPayload()).contains("Synced 2 domains");
     verify(jedisClient)
         .setAll(ImmutableList.of(expectedDomainResource("same-batch.tld", liveSuccessor)));
     verify(jedisClient).deleteAll(Domain.class, ImmutableList.of());
+    // Both rows are already in the batch, so the winning active row is reused without reloading
+    // Domain entities or calling loadByKeys.
+    verify(spyTm, times(1)).query(anyString(), eq(Domain.class));
+    verify(spyTm, never()).loadByKeys(any());
     assertThat(
             DatabaseHelper.loadByKey(Cursor.createGlobalVKey(REMOTE_CACHE_DOMAIN_SYNC))
                 .getCursorTime())
         .isEqualTo(resavedOldDeleted.getUpdateTimestamp().getTimestamp());
+  }
+
+  @Test
+  void test_syncDomains_supersededExpiredDeletedResaved_writesNewerSoftDeletedXapRow() {
+    Instant expiredDel = START_TIME.minus(Duration.ofDays(20));
+    Domain expiredDeleted = persistDeletedDomain("expired-to-xap.tld", expiredDel);
+    clock.advanceBy(Duration.ofDays(1));
+    Instant newerXapDel = START_TIME.minus(Duration.ofDays(2));
+    Domain newerXap = persistDeletedDomain("expired-to-xap.tld", newerXapDel);
+    assertThat(newerXap.getRepoId()).isNotEqualTo(expiredDeleted.getRepoId());
+
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    verify(jedisClient)
+        .setAll(ImmutableList.of(expectedDomainResource("expired-to-xap.tld", newerXap)));
+    verify(jedisClient).deleteAll(Domain.class, ImmutableList.of());
+    clearInvocations(jedisClient);
+
+    // Later batch: resaving the expired old row must write the newer XAP soft-deleted row with its
+    // XAP expiration rather than deleting the domain from Valkey.
+    clock.advanceBy(Duration.ofDays(1));
+    persistResource(expiredDeleted.asBuilder().setLastEppUpdateTime(expiredDel).build());
+    FakeResponse resp2 = new FakeResponse();
+    JpaTransactionManager originalTm = tm();
+    JpaTransactionManager spyTm = spy(originalTm);
+    setJpaTm(() -> spyTm);
+    try {
+      new SyncRemoteCacheAction(lockHandler, resp2, Optional.of(jedisClient), XAP_LENGTH).run();
+    } finally {
+      setJpaTm(() -> originalTm);
+    }
+
+    assertThat(resp2.getStatus()).isEqualTo(SC_OK);
+    verify(jedisClient)
+        .setAll(ImmutableList.of(expectedDomainResource("expired-to-xap.tld", newerXap)));
+    verify(jedisClient).deleteAll(Domain.class, ImmutableList.of());
+    verify(spyTm, times(1)).query(anyString(), eq(Domain.class));
+    verify(spyTm).loadByKeys(ImmutableSet.of(newerXap.createVKey()));
+  }
+
+  @Test
+  void test_syncDomains_supersededDeletedNotInBatch_loadsOnlyMissingReplacementViaLoadByKeys() {
+    Instant t1Del = START_TIME.minus(Duration.ofDays(4));
+    Domain oldDeleted = persistDeletedDomain("missing-winner.tld", t1Del);
+    clock.advanceBy(Duration.ofDays(1));
+    Domain liveSuccessor = persistActiveDomain("missing-winner.tld");
+    assertThat(liveSuccessor.getRepoId()).isNotEqualTo(oldDeleted.getRepoId());
+
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    clearInvocations(jedisClient);
+
+    // Later batch contains a superseded deleted row whose winner is NOT in the batch, an
+    // unsuperseded deleted row already in the batch, and an active row.
+    clock.advanceBy(Duration.ofDays(1));
+    persistResource(oldDeleted.asBuilder().setLastEppUpdateTime(t1Del).build());
+    clock.advanceOneMilli();
+    Domain unsupersededDeleted = persistDeletedDomain("unsuperseded-deleted.tld", START_TIME);
+    clock.advanceOneMilli();
+    Domain activeDomain = persistActiveDomain("fresh-active.tld");
+
+    FakeResponse resp2 = new FakeResponse();
+    JpaTransactionManager originalTm = tm();
+    JpaTransactionManager spyTm = spy(originalTm);
+    setJpaTm(() -> spyTm);
+    try {
+      new SyncRemoteCacheAction(lockHandler, resp2, Optional.of(jedisClient), XAP_LENGTH).run();
+    } finally {
+      setJpaTm(() -> originalTm);
+    }
+
+    assertThat(resp2.getStatus()).isEqualTo(SC_OK);
+    assertThat(resp2.getPayload()).contains("Synced 3 domains");
+    verify(jedisClient)
+        .setAll(
+            ImmutableList.of(
+                expectedDomainResource("missing-winner.tld", liveSuccessor),
+                expectedDomainResource("unsuperseded-deleted.tld", unsupersededDeleted),
+                expectedDomainResource("fresh-active.tld", activeDomain)));
+    verify(jedisClient).deleteAll(Domain.class, ImmutableList.of());
+    // Only the single missing replacement key should be loaded via loadByKeys; the unsuperseded
+    // deleted row is already in the batch and must not be reloaded.
+    verify(spyTm, times(1)).query(anyString(), eq(Domain.class));
+    verify(spyTm).loadByKeys(ImmutableSet.of(liveSuccessor.createVKey()));
+  }
+
+  @Test
+  void test_syncDomains_supersededExpiredWinnerNotInBatch_evictsWithoutLoadByKeys() {
+    Instant olderExpiredDel = START_TIME.minus(Duration.ofDays(30));
+    Domain olderExpired = persistDeletedDomain("both-expired.tld", olderExpiredDel);
+    clock.advanceBy(Duration.ofDays(1));
+    Instant newerExpiredDel = START_TIME.minus(Duration.ofDays(20));
+    Domain newerExpired = persistDeletedDomain("both-expired.tld", newerExpiredDel);
+    assertThat(newerExpired.getRepoId()).isNotEqualTo(olderExpired.getRepoId());
+
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    verify(jedisClient).deleteAll(Domain.class, ImmutableList.of("both-expired.tld"));
+    verify(jedisClient).setAll(ImmutableList.of());
+    clearInvocations(jedisClient);
+
+    // Later batch: resaving olderExpired when newerExpired is also past the retention window
+    // must still evict the domain without fetching newerExpired via loadByKeys.
+    clock.advanceBy(Duration.ofDays(1));
+    persistResource(olderExpired.asBuilder().setLastEppUpdateTime(olderExpiredDel).build());
+    FakeResponse resp2 = new FakeResponse();
+    JpaTransactionManager originalTm = tm();
+    JpaTransactionManager spyTm = spy(originalTm);
+    setJpaTm(() -> spyTm);
+    try {
+      new SyncRemoteCacheAction(lockHandler, resp2, Optional.of(jedisClient), XAP_LENGTH).run();
+    } finally {
+      setJpaTm(() -> originalTm);
+    }
+
+    assertThat(resp2.getStatus()).isEqualTo(SC_OK);
+    verify(jedisClient).deleteAll(Domain.class, ImmutableList.of("both-expired.tld"));
+    verify(jedisClient).setAll(ImmutableList.of());
+    verify(spyTm, times(1)).query(anyString(), eq(Domain.class));
+    verify(spyTm, never()).loadByKeys(any());
   }
 
   @Test
