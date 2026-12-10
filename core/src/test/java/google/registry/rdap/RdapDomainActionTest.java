@@ -77,9 +77,11 @@ class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
     super(RdapDomainAction.class);
   }
 
+  private Duration domainExpiryAccessPeriodTotalLength = Duration.ofDays(10);
+
   @Override
   protected RdapDomainAction createAction() {
-    return new RdapDomainAction(Duration.ofDays(10));
+    return new RdapDomainAction(domainExpiryAccessPeriodTotalLength);
   }
 
   private Host host1;
@@ -835,6 +837,40 @@ class RdapDomainActionTest extends RdapActionBaseTestCase<RdapDomainAction> {
             .asBuilder()
             .setDeletionTime(START_TIME.minus(xapLength).minusMillis(1))
             .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));
+    assertThat(response.getStatus()).isEqualTo(404);
+  }
+
+  @Test
+  void testDomainInExpiryAccessPeriod_nonDefaultXapLength_honorsConfiguredBoundary() {
+    persistResource(
+        Tld.get("lol")
+            .asBuilder()
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    Duration customXapLength = Duration.ofDays(5);
+    domainExpiryAccessPeriodTotalLength = customXapLength;
+    beforeEachRdapActionBaseTestCase();
+
+    // 1. One milli before the configured 5-day expiry -> returns XAP 404.
+    persistResource(
+        domainDeleted
+            .asBuilder()
+            .setDeletionTime(START_TIME.minus(customXapLength).plusMillis(1))
+            .build());
+    assertAboutJson()
+        .that(generateActualJson("dodo.lol"))
+        .isEqualTo(generateExpectedXapError("dodo.lol"));
+    assertThat(response.getStatus()).isEqualTo(404);
+
+    // 2. At exact configured 5-day expiry (within default 10d) -> returns standard 404.
+    persistResource(
+        domainDeleted.asBuilder().setDeletionTime(START_TIME.minus(customXapLength)).build());
+    response = new FakeResponse();
+    action.response = response;
     assertAboutJson()
         .that(generateActualJson("dodo.lol"))
         .isEqualTo(generateExpectedJsonError("dodo.lol not found", 404));

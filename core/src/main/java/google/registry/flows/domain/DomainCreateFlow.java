@@ -54,6 +54,7 @@ import static google.registry.model.tld.Tld.TldState.START_DATE_SUNRISE;
 import static google.registry.model.tld.label.ReservationType.NAME_COLLISION;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.util.DateTimeUtils.END_INSTANT;
+import static google.registry.util.DateTimeUtils.earliestOf;
 import static google.registry.util.DateTimeUtils.plusYears;
 
 import com.google.common.collect.ImmutableList;
@@ -215,6 +216,13 @@ public final class DomainCreateFlow implements MutatingFlow {
 
   /** Anchor tenant creates should always be for 2 years, since they get 2 years free. */
   private static final int ANCHOR_TENANT_CREATE_VALID_YEARS = 2;
+
+  /**
+   * Bounded TTL for speculative post-commit Valkey writes on domain re-registration. Preserves
+   * immediate cache freshness on the happy path while guaranteeing any delayed out-of-order {@code
+   * afterCommit} write self-heals within 15 minutes instead of poisoning Valkey indefinitely.
+   */
+  private static final Duration POST_COMMIT_CACHE_TTL = Duration.ofMinutes(15);
 
   @Inject ExtensionManager extensionManager;
   @Inject EppInput eppInput;
@@ -476,7 +484,9 @@ public final class DomainCreateFlow implements MutatingFlow {
                                       new SimplifiedJedisClient.JedisResource<>(
                                           targetId,
                                           createdDomain.asBuilder().build(),
-                                          END_INSTANT));
+                                          earliestOf(
+                                              now.plus(POST_COMMIT_CACHE_TTL),
+                                              createdDomain.getDeletionTime())));
                                 } catch (RuntimeException e) {
                                   logger.atWarning().withCause(e).log(
                                       "Failed to update Valkey cache for newly created domain %s.",

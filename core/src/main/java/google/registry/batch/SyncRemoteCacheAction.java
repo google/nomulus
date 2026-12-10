@@ -39,11 +39,13 @@ import google.registry.cache.SimplifiedJedisClient;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.model.EppResource;
 import google.registry.model.ForeignKeyUtils;
+import google.registry.model.ForeignKeyUtils.MostRecentResource;
 import google.registry.model.common.Cursor;
 import google.registry.model.domain.Domain;
 import google.registry.model.host.Host;
 import google.registry.model.tld.Tld;
 import google.registry.model.tld.Tlds;
+import google.registry.persistence.VKey;
 import google.registry.request.Action;
 import google.registry.request.Response;
 import google.registry.request.auth.Auth;
@@ -167,28 +169,67 @@ public class SyncRemoteCacheAction implements Runnable {
       return 0;
     }
     logger.atInfo().log("Processing %d domains", domains.size());
+    ImmutableList<Domain> authoritativeDomains =
+        resolveAuthoritativeDomains(domains, tm().getTxTime());
+    processResources(Domain.class, authoritativeDomains, Domain::getDomainName);
+    setNewCursorTime(domains, REMOTE_CACHE_DOMAIN_SYNC);
+    return domains.size();
+  }
+
+  private ImmutableList<Domain> resolveAuthoritativeDomains(List<Domain> domains, Instant now) {
     ImmutableSet<String> nonActiveDomainNames =
         domains.stream()
             .filter(domain -> !domain.getDeletionTime().equals(END_INSTANT))
             .map(Domain::getDomainName)
             .collect(toImmutableSet());
-    ImmutableMap<String, Domain> mostRecentDomains =
-        nonActiveDomainNames.isEmpty()
-            ? ImmutableMap.of()
-            : ForeignKeyUtils.loadMostRecentResourceObjects(
-                Domain.class, nonActiveDomainNames, false);
-    ImmutableList<Domain> authoritativeDomains =
-        domains.stream()
-            .collect(
-                toImmutableMap(
-                    Domain::getDomainName,
-                    domain -> mostRecentDomains.getOrDefault(domain.getDomainName(), domain),
-                    (first, second) -> first))
-            .values()
-            .asList();
-    processResources(Domain.class, authoritativeDomains, Domain::getDomainName);
-    setNewCursorTime(domains, REMOTE_CACHE_DOMAIN_SYNC);
-    return domains.size();
+    if (nonActiveDomainNames.isEmpty()) {
+      return ImmutableList.copyOf(domains);
+    }
+    ImmutableMap<String, MostRecentResource> mostRecentByDomainName =
+        ForeignKeyUtils.loadMostRecentResources(Domain.class, nonActiveDomainNames, false);
+    ImmutableMap<String, Domain> domainsByRepoId =
+        domains.stream().collect(toImmutableMap(Domain::getRepoId, Function.identity()));
+    // Only fetch missing winning domains that will actually be saved to Valkey. If even the most
+    // recent row for a domain is past the Valkey retention window, every row for that domain in
+    // the batch has deletionTime <= mostRecent.deletionTime() and is also past retention, so
+    // falling back to the already-loaded batch row still evicts the domain from Valkey without
+    // an extra DB read.
+    ImmutableSet<VKey<Domain>> missingWinningKeys =
+        mostRecentByDomainName.values().stream()
+            .filter(mostRecent -> getDomainExpirationTime(mostRecent.deletionTime()).isAfter(now))
+            .map(MostRecentResource::repoId)
+            .filter(repoId -> !domainsByRepoId.containsKey(repoId))
+            .map(repoId -> VKey.create(Domain.class, repoId))
+            .collect(toImmutableSet());
+    ImmutableMap<VKey<? extends Domain>, Domain> loadedMissingDomains =
+        missingWinningKeys.isEmpty() ? ImmutableMap.of() : tm().loadByKeys(missingWinningKeys);
+    return domains.stream()
+        .collect(
+            toImmutableMap(
+                Domain::getDomainName,
+                domain ->
+                    resolveAuthoritativeDomain(
+                        domain, mostRecentByDomainName, domainsByRepoId, loadedMissingDomains),
+                (first, second) -> first))
+        .values()
+        .asList();
+  }
+
+  private static Domain resolveAuthoritativeDomain(
+      Domain domain,
+      ImmutableMap<String, MostRecentResource> mostRecentByDomainName,
+      ImmutableMap<String, Domain> domainsByRepoId,
+      ImmutableMap<VKey<? extends Domain>, Domain> loadedMissingDomains) {
+    MostRecentResource mostRecent = mostRecentByDomainName.get(domain.getDomainName());
+    if (mostRecent == null) {
+      return domain;
+    }
+    Domain inBatch = domainsByRepoId.get(mostRecent.repoId());
+    if (inBatch != null) {
+      return inBatch;
+    }
+    return loadedMissingDomains.getOrDefault(
+        VKey.create(Domain.class, mostRecent.repoId()), domain);
   }
 
   private int syncHosts() {
@@ -236,11 +277,15 @@ public class SyncRemoteCacheAction implements Runnable {
     logger.atInfo().log("Set %d in the remote cache", toSave.size());
   }
 
+  private Instant getDomainExpirationTime(Instant deletionTime) {
+    return deletionTime.equals(END_INSTANT)
+        ? END_INSTANT
+        : deletionTime.plus(domainExpiryAccessPeriodTotalLength);
+  }
+
   private Instant getExpirationTime(EppResource resource) {
     if (resource instanceof Domain domain) {
-      return domain.getDeletionTime().equals(END_INSTANT)
-          ? END_INSTANT
-          : domain.getDeletionTime().plus(domainExpiryAccessPeriodTotalLength);
+      return getDomainExpirationTime(domain.getDeletionTime());
     }
     return resource.getDeletionTime();
   }

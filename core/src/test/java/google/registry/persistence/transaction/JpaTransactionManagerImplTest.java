@@ -1176,6 +1176,56 @@ class JpaTransactionManagerImplTest {
         .hasLogAtLevelWithMessage(Level.WARNING, "Post-commit callback failed.");
   }
 
+  @Test
+  void afterCommit_insideNestedReTransact_runsOnlyAfterOutermostCommit() {
+    ImmutableList.Builder<String> events = new ImmutableList.Builder<>();
+    AtomicBoolean innerCallbackRan = new AtomicBoolean(false);
+    tm().transact(
+            () -> {
+              insertPerson(42);
+              tm().reTransact(
+                      () -> {
+                        tm().afterCommit(
+                                () -> {
+                                  assertThat(tm().inTransaction()).isFalse();
+                                  assertPersonExist(42);
+                                  innerCallbackRan.set(true);
+                                  events.add("inner-after-commit");
+                                });
+                        events.add("inner-tx");
+                      });
+              assertThat(innerCallbackRan.get()).isFalse();
+              events.add("outer-after-inner");
+            });
+    assertThat(innerCallbackRan.get()).isTrue();
+    assertThat(events.build())
+        .containsExactly("inner-tx", "outer-after-inner", "inner-after-commit")
+        .inOrder();
+  }
+
+  @Test
+  void afterCommit_insideNestedReTransact_notRunWhenOuterRollsBack() {
+    AtomicBoolean innerCompleted = new AtomicBoolean(false);
+    AtomicBoolean callbackRan = new AtomicBoolean(false);
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            tm().transact(
+                    () -> {
+                      insertPerson(42);
+                      tm().reTransact(
+                              () -> {
+                                tm().afterCommit(() -> callbackRan.set(true));
+                                innerCompleted.set(true);
+                              });
+                      assertThat(callbackRan.get()).isFalse();
+                      throw new RuntimeException("outer abort");
+                    }));
+    assertThat(innerCompleted.get()).isTrue();
+    assertThat(callbackRan.get()).isFalse();
+    assertPersonEmpty();
+  }
+
   private static void insertPerson(int age) {
     tm().getEntityManager()
         .createNativeQuery(String.format("INSERT INTO Person (age) VALUES (%d)", age))
