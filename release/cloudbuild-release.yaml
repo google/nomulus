@@ -204,7 +204,6 @@ steps:
         awk '{print $2}')
       for service in frontend backend pubapi console
       do
-        # non-canary
         sed s/GCP_PROJECT/${PROJECT_ID}/g ./jetty/kubernetes/nomulus-${service}.yaml | \
           sed s/latest/${TAG_NAME}/g | \
           sed s/ENVIRONMENT/${env}/g | \
@@ -219,27 +218,6 @@ steps:
         then
           sed -i s/${PROJECT_ID}.iam.gserviceaccount.com/${project}.iam.gserviceaccount.com/g \
             ./jetty/kubernetes/nomulus-${env}-${service}.yaml
-        fi
-        # canary
-        sed s/GCP_PROJECT/${PROJECT_ID}/g ./jetty/kubernetes/nomulus-${service}.yaml | \
-          sed s/latest/${TAG_NAME}/g | \
-          sed s/ENVIRONMENT/${env}/g | \
-          sed s/PROXY_ENV/"${env}_canary"/g | \
-          sed s/EPP/"epp-canary"/g | \
-          sed s/${service}/${service}-canary/g | \
-          # Undo prober endpoint replacement done in the previous line.
-          # The link should stay as /ready/${service}.
-          sed s/"ready\/${service}-canary"/"ready\/${service}"/g \
-          > ./jetty/kubernetes/nomulus-${env}-${service}-canary.yaml
-        # Proxy '--log' flag does not work on production.
-        if [ ${env} == production ]
-        then
-          sed -i s/--log,//g ./jetty/kubernetes/nomulus-${env}-${service}-canary.yaml
-        fi
-        if [ ${service} == frontend ]
-        then
-          sed -i s/${PROJECT_ID}.iam.gserviceaccount.com/${project}.iam.gserviceaccount.com/g \
-            ./jetty/kubernetes/nomulus-${env}-${service}-canary.yaml
         fi
         # partial phase manifests
         for stage in 1 5
@@ -262,10 +240,8 @@ steps:
           ./jetty/kubernetes/gateway/nomulus-route-${service}.yaml \
           > ./jetty/kubernetes/gateway/nomulus-route-${env}-${service}.yaml
         # GCP backend policy
-          sed s/SERVICE/${service}/g ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}.yaml \
-            > ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}-${service}.yaml
-          sed s/SERVICE/${service}-canary/g ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}.yaml \
-            > ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}-${service}-canary.yaml
+        sed s/SERVICE/${service}/g ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}.yaml \
+          > ./jetty/kubernetes/gateway/nomulus-backend-policy-${env}-${service}.yaml
       done
       # Generate manifests for epp-server (which doesn't use HTTP gateway routing)
       # Lowercase EPP-v2 to epp-v2 to match reserved static GCE IP names.

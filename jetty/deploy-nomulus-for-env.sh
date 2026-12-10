@@ -41,17 +41,6 @@ do
   sed s/EPP/"epp"/g | \
   kubectl apply --grace-period=1 -f -
   kubectl rollout restart deployment/${service}
-  # canary
-  sed s/GCP_PROJECT/"${project}"/g "./kubernetes/nomulus-${service}.yaml" | \
-  sed s/ENVIRONMENT/"${environment}"/g | \
-  sed s/PROXY_ENV/"${environment}_canary"/g | \
-  sed s/EPP/"epp-canary"/g | \
-  sed s/"${service}"/"${service}-canary"/g | \
-  # Undo prober endpoint replacement done in the previous line.
-  # The link should stay as /ready/${service}.
-  sed s/"ready\/${service}-canary"/"ready\/${service}"/g | \
-  kubectl apply --grace-period=1 -f -
-  kubectl rollout restart deployment/${service}-canary
 done
 kubectl apply -f "./kubernetes/gateway/nomulus-gateway.yaml"
 kubectl apply -f "./kubernetes/gateway/nomulus-iap-${environment}.yaml"
@@ -60,8 +49,6 @@ do
   sed s/BASE_DOMAIN/"${base_domain}"/g "./kubernetes/gateway/nomulus-route-${service}.yaml" | \
   kubectl apply -f -
   sed s/SERVICE/"${service}"/g "./kubernetes/gateway/nomulus-backend-policy-${environment}.yaml" | \
-  kubectl apply -f -
-  sed s/SERVICE/"${service}-canary"/g "./kubernetes/gateway/nomulus-backend-policy-${environment}.yaml" | \
   kubectl apply -f -
 done
 
