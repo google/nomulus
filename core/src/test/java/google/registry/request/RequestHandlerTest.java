@@ -20,6 +20,7 @@ import static google.registry.request.Action.Method.POST;
 import static google.registry.request.auth.Auth.AUTH_ADMIN;
 import static google.registry.request.auth.Auth.AUTH_PUBLIC;
 import static google.registry.request.auth.AuthResult.NOT_AUTHENTICATED;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -31,6 +32,9 @@ import static org.mockito.Mockito.when;
 import com.google.common.testing.NullPointerTester;
 import google.registry.model.console.User;
 import google.registry.model.console.UserRoles;
+import google.registry.request.HttpException.BadRequestException;
+import google.registry.request.HttpException.NoContentException;
+import google.registry.request.HttpException.NotModifiedException;
 import google.registry.request.HttpException.ServiceUnavailableException;
 import google.registry.request.auth.AuthResult;
 import google.registry.request.auth.AuthSettings.AuthLevel;
@@ -485,6 +489,81 @@ public final class RequestHandlerTest {
     verify(rsp).setStatus(500);
     verify(rsp).getWriter();
     assertThat(httpOutput.toString()).isEqualTo("Internal server error, please try again later");
-    assertMetric("/bumblebee", GET, AuthLevel.NONE, true, 500);
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, false, 500);
+  }
+
+  @Test
+  void testHandleRequest_taskThrowsNoContentException_recordsSuccess() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    doThrow(new NoContentException("Nothing to do")).when(bumblebeeTask).run();
+
+    handler.handleRequest(req, rsp);
+
+    verify(bumblebeeTask).run();
+    verify(rsp).setStatus(204);
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, true, 204);
+  }
+
+  @Test
+  void testHandleRequest_taskThrowsNotModifiedException_recordsSuccess() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    doThrow(new NotModifiedException()).when(bumblebeeTask).run();
+
+    handler.handleRequest(req, rsp);
+
+    verify(bumblebeeTask).run();
+    verify(rsp).setStatus(304);
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, true, 304);
+  }
+
+  @Test
+  void testHandleRequest_taskThrowsBadRequestException_recordsFailure() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    doThrow(new BadRequestException("Bad input")).when(bumblebeeTask).run();
+
+    handler.handleRequest(req, rsp);
+
+    verify(bumblebeeTask).run();
+    verify(rsp).sendError(400, "Bad input");
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, false, 400);
+  }
+
+  @Test
+  void testHandleRequest_actionSets500Status_recordsFailure() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    when(rsp.getStatus()).thenReturn(500);
+
+    handler.handleRequest(req, rsp);
+
+    verify(bumblebeeTask).run();
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, false, 500);
+  }
+
+  @Test
+  void testHandleRequest_taskThrowsError_recordsFailure() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    doThrow(new NoClassDefFoundError("Could not initialize class Foo")).when(bumblebeeTask).run();
+
+    assertThrows(NoClassDefFoundError.class, () -> handler.handleRequest(req, rsp));
+
+    verify(bumblebeeTask).run();
+    // The Error propagates to the servlet container, which is what turns it into a 500, so the
+    // status recorded here is still the response's default.
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, false, 200);
   }
 }

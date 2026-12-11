@@ -100,7 +100,7 @@ public abstract class ConsoleApiAction implements Runnable {
       logger.atWarning().withCause(e).log("Error in request");
       setFailedResponse(Throwables.getRootCause(e).getMessage(), SC_BAD_REQUEST);
     } catch (Throwable t) {
-      logger.atWarning().withCause(t).log("Internal server error");
+      logger.atSevere().withCause(t).log("Internal server error");
       setFailedResponse(Throwables.getRootCause(t).getMessage(), SC_INTERNAL_SERVER_ERROR);
     }
   }

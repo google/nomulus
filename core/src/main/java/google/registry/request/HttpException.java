@@ -60,13 +60,19 @@ public abstract class HttpException extends RuntimeException {
   }
 
   /**
-   * Transmits the error response to the client.
+   * Transmits the response to the client.
    *
-   * <p>{@link #getMessage()} will be sent to the browser, whereas {@link #toString()} and
-   * {@link #getCause()} will be logged.
+   * <p>For error codes (4xx/5xx), {@link #getMessage()} will be sent to the browser. Non-error
+   * codes (e.g. 204, 304) carry no body, so they are set with {@code setStatus()} rather than
+   * {@code sendError()}, which is reserved for errors. {@link #toString()} and {@link #getCause()}
+   * are always logged.
    */
   public final void send(HttpServletResponse rsp) throws IOException {
-    rsp.sendError(getResponseCode(), htmlEscaper().escape(getMessage()));
+    if (getResponseCode() < 400) {
+      rsp.setStatus(getResponseCode());
+    } else {
+      rsp.sendError(getResponseCode(), htmlEscaper().escape(getMessage()));
+    }
     logger.at(logLevel).withCause(getCause()).log("%s", this);
   }
 
@@ -194,7 +200,7 @@ public abstract class HttpException extends RuntimeException {
     }
 
     public InternalServerErrorException(String message, Throwable cause) {
-      super(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, message, cause);
+      super(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, message, cause, Level.SEVERE);
     }
 
     @Override

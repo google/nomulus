@@ -172,7 +172,9 @@ public class RequestHandler<C> {
         .requestModule(new RequestModule(req, rsp, authResult.get()))
         .build();
     // Apply the selected Route to the component to produce an Action instance, and run it.
-    boolean success = true;
+    // Start pessimistic so that anything escaping this method (e.g. an Error, or an IOException
+    // while writing the error response) is recorded as a failure.
+    boolean success = false;
     int statusOverride = 0;
     Instant startTime = clock.now();
     try {
@@ -181,9 +183,12 @@ public class RequestHandler<C> {
         rsp.setContentType(PLAIN_TEXT_UTF_8.toString());
         rsp.getWriter().write("OK\n");
       }
+      success = true;
     } catch (HttpException e) {
       e.send(rsp);
-      success = false;
+      // HttpExceptions with non-error (2xx/3xx) codes are deliberate outcomes, e.g. RDE actions
+      // throw a 204 NoContentException to stop Cloud Tasks from retrying.
+      success = e.getResponseCode() < 400;
       statusOverride = e.getResponseCode();
     } catch (Exception e) {
       rsp.setStatus(SC_INTERNAL_SERVER_ERROR);
@@ -194,6 +199,11 @@ public class RequestHandler<C> {
       int responseStatus = rsp.getStatus();
       int status =
           responseStatus > 0 ? responseStatus : (statusOverride > 0 ? statusOverride : SC_OK);
+      if (status >= 500) {
+        // Some actions (e.g. ConsoleApiAction) catch their own exceptions and set a 5xx status
+        // instead of throwing, so any server error status counts as a failure.
+        success = false;
+      }
       requestMetrics.record(
           Duration.between(startTime, clock.now()),
           path,
