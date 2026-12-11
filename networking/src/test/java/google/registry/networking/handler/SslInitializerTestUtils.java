@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import google.registry.networking.module.CertificateSupplierModule.TlsCredentials;
 import google.registry.util.SelfSignedCaCertificate;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -284,8 +285,7 @@ public final class SslInitializerTestUtils {
         requireClientCert,
         validateClientCert,
         sslProvider,
-        Suppliers.ofInstance(serverKey),
-        Suppliers.ofInstance(serverCerts),
+        Suppliers.ofInstance(new TlsCredentials(serverKey, serverCerts)),
         Optional.of(trustManager));
   }
 
