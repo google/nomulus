@@ -37,6 +37,9 @@ import google.registry.flows.SessionMetadata;
 import google.registry.flows.TlsCredentials.BadRegistrarCertificateException;
 import google.registry.flows.TlsCredentials.BadRegistrarIpAddressException;
 import google.registry.flows.TlsCredentials.MissingRegistrarCertificateException;
+import google.registry.flows.TlsCredentials.RegistrarCertificateHostnameMismatchException;
+import google.registry.flows.TlsCredentials.RevokedRegistrarCertificateException;
+import google.registry.flows.TlsCredentials.UntrustedRegistrarCertificateException;
 import google.registry.flows.TransportCredentials;
 import google.registry.flows.TransportCredentials.BadRegistrarPasswordException;
 import google.registry.model.eppcommon.ProtocolDefinition;
@@ -63,6 +66,9 @@ import java.util.Set;
  * @error {@link BadRegistrarCertificateException}
  * @error {@link BadRegistrarIpAddressException}
  * @error {@link MissingRegistrarCertificateException}
+ * @error {@link RevokedRegistrarCertificateException}
+ * @error {@link UntrustedRegistrarCertificateException}
+ * @error {@link RegistrarCertificateHostnameMismatchException}
  * @error {@link BadRegistrarPasswordException}
  * @error {@link LoginFlow.AlreadyLoggedInException}
  * @error {@link BadRegistrarIdException}

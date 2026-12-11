@@ -14,6 +14,9 @@
 
 package google.registry.flows.session;
 
+import static google.registry.model.common.FeatureFlag.FeatureName.ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH;
+import static google.registry.model.common.FeatureFlag.FeatureStatus.ACTIVE;
+import static google.registry.testing.DatabaseHelper.persistFeatureFlag;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 
@@ -25,7 +28,11 @@ import google.registry.flows.TlsCredentials;
 import google.registry.flows.TlsCredentials.BadRegistrarCertificateException;
 import google.registry.flows.TlsCredentials.BadRegistrarIpAddressException;
 import google.registry.flows.TlsCredentials.MissingRegistrarCertificateException;
+import google.registry.flows.TlsCredentials.RegistrarCertificateHostnameMismatchException;
+import google.registry.flows.TlsCredentials.RevokedRegistrarCertificateException;
+import google.registry.flows.TlsCredentials.UntrustedRegistrarCertificateException;
 import google.registry.flows.certs.CertificateChecker;
+import google.registry.flows.session.LoginFlow.TooManyFailedLoginsException;
 import google.registry.model.registrar.Registrar;
 import google.registry.testing.CertificateSamples;
 import google.registry.util.CidrAddressBlock;
@@ -37,6 +44,7 @@ import org.junit.jupiter.api.Test;
 /** Unit tests for {@link LoginFlow} when accessed via a TLS transport. */
 public class LoginFlowViaTlsTest extends LoginFlowTestCase {
 
+  private static final Instant NOW = Instant.parse("2020-11-01T00:00:00Z");
   private static final Optional<String> GOOD_CERT = Optional.of(CertificateSamples.SAMPLE_CERT3);
   private static final Optional<String> GOOD_CERT_HASH =
       Optional.of(CertificateSamples.SAMPLE_CERT3_HASH);
@@ -59,6 +67,11 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
           ImmutableSet.of("secp256r1", "secp384r1"),
           clock);
 
+  private TlsCredentials tlsCredentials(Optional<String> certHash, Optional<InetAddress> ip) {
+    return new TlsCredentials(
+        true, certHash, false, ImmutableSet.of(), ip, certificateChecker, clock);
+  }
+
   @Override
   protected Registrar.Builder getRegistrarBuilder() {
     return super.getRegistrarBuilder()
@@ -70,7 +83,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
   void testSuccess_withGoodCredentials() throws Exception {
     clock.setTo(Instant.parse("2020-11-01T00:00:00Z"));
     persistResource(getRegistrarBuilder().build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, GOOD_IP, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IP);
     doSuccessfulTest("login_valid.xml");
   }
 
@@ -82,7 +95,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
             .setIpAddressAllowList(
                 ImmutableList.of(CidrAddressBlock.create("2001:db8:0:0:0:0:1:1/32")))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, GOOD_IPV6, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IPV6);
     doSuccessfulTest("login_valid.xml");
   }
 
@@ -94,7 +107,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
             .setIpAddressAllowList(
                 ImmutableList.of(CidrAddressBlock.create("2001:db8:0:0:0:0:1:1/32")))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, GOOD_IPV6, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IPV6);
     doSuccessfulTest("login_valid.xml");
   }
 
@@ -105,21 +118,114 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
         getRegistrarBuilder()
             .setIpAddressAllowList(ImmutableList.of(CidrAddressBlock.create("192.168.1.255/24")))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, GOOD_IP, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IP);
+    doSuccessfulTest("login_valid.xml");
+  }
+
+  @Test
+  void testSuccess_withCertificateHostnameAuth() throws Exception {
+    clock.setTo(NOW);
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        getRegistrarBuilder()
+            .setClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.registrar.example"))
+            .build());
+    credentials =
+        new TlsCredentials(
+            true,
+            BAD_CERT_HASH,
+            true,
+            ImmutableSet.of("epp.registrar.example"),
+            GOOD_IP,
+            certificateChecker,
+            clock);
     doSuccessfulTest("login_valid.xml");
   }
 
   @Test
   void testFailure_incorrectClientCertificateHash() throws Exception {
     persistResource(getRegistrarBuilder().build());
-    credentials = new TlsCredentials(true, BAD_CERT_HASH, GOOD_IP, certificateChecker);
+    credentials = tlsCredentials(BAD_CERT_HASH, GOOD_IP);
     doFailingTest("login_valid.xml", BadRegistrarCertificateException.class);
+  }
+
+  @Test
+  void testFailure_revokedClientCertificate_andTooManyFailedLogins() {
+    clock.setTo(NOW);
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        getRegistrarBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.registrar.example"))
+            .setRevokedClientCertificateHashes(ImmutableSet.of(GOOD_CERT_HASH.get()))
+            .build());
+    credentials =
+        new TlsCredentials(
+            true,
+            GOOD_CERT_HASH,
+            true,
+            ImmutableSet.of("epp.registrar.example"),
+            GOOD_IP,
+            certificateChecker,
+            clock);
+    doFailingTest("login_valid.xml", RevokedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", RevokedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", RevokedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", TooManyFailedLoginsException.class);
+  }
+
+  @Test
+  void testFailure_untrustedClientCertificateChain_andTooManyFailedLogins() {
+    clock.setTo(NOW);
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        getRegistrarBuilder()
+            .setClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.registrar.example"))
+            .build());
+    credentials =
+        new TlsCredentials(
+            true,
+            BAD_CERT_HASH,
+            false,
+            ImmutableSet.of("epp.registrar.example"),
+            GOOD_IP,
+            certificateChecker,
+            clock);
+    doFailingTest("login_valid.xml", UntrustedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", UntrustedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", UntrustedRegistrarCertificateException.class);
+    doFailingTest("login_valid.xml", TooManyFailedLoginsException.class);
+  }
+
+  @Test
+  void testFailure_clientCertificateHostnameMismatch_andTooManyFailedLogins() {
+    clock.setTo(NOW);
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    persistResource(
+        getRegistrarBuilder()
+            .setClientCertificate(null, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.registrar.example"))
+            .build());
+    credentials =
+        new TlsCredentials(
+            true,
+            BAD_CERT_HASH,
+            true,
+            ImmutableSet.of("other.registrar.example"),
+            GOOD_IP,
+            certificateChecker,
+            clock);
+    doFailingTest("login_valid.xml", RegistrarCertificateHostnameMismatchException.class);
+    doFailingTest("login_valid.xml", RegistrarCertificateHostnameMismatchException.class);
+    doFailingTest("login_valid.xml", RegistrarCertificateHostnameMismatchException.class);
+    doFailingTest("login_valid.xml", TooManyFailedLoginsException.class);
   }
 
   @Test
   void testFailure_missingClientCertificateAndHash() {
     persistResource(getRegistrarBuilder().build());
-    credentials = new TlsCredentials(true, Optional.empty(), GOOD_IP, certificateChecker);
+    credentials = tlsCredentials(Optional.empty(), GOOD_IP);
     doFailingTest("login_valid.xml", MissingRegistrarCertificateException.class);
   }
 
@@ -132,7 +238,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
                     CidrAddressBlock.create(InetAddresses.forString("192.168.1.1"), 32),
                     CidrAddressBlock.create(InetAddresses.forString("2001:db8::1"), 128)))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, Optional.empty(), certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, Optional.empty());
     doFailingTest("login_valid.xml", BadRegistrarIpAddressException.class);
   }
 
@@ -145,7 +251,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
                     CidrAddressBlock.create(InetAddresses.forString("192.168.1.1"), 32),
                     CidrAddressBlock.create(InetAddresses.forString("2001:db8::1"), 128)))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, BAD_IP, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, BAD_IP);
     doFailingTest("login_valid.xml", BadRegistrarIpAddressException.class);
   }
 
@@ -158,7 +264,7 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
                     CidrAddressBlock.create(InetAddresses.forString("192.168.1.1"), 32),
                     CidrAddressBlock.create(InetAddresses.forString("2001:db8::1"), 128)))
             .build());
-    credentials = new TlsCredentials(true, GOOD_CERT_HASH, BAD_IPV6, certificateChecker);
+    credentials = tlsCredentials(GOOD_CERT_HASH, BAD_IPV6);
     doFailingTest("login_valid.xml", BadRegistrarIpAddressException.class);
   }
 }
