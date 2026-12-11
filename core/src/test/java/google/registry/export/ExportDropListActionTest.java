@@ -15,6 +15,8 @@
 package google.registry.export;
 
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.persistence.PersistenceModule.TransactionIsolationLevel.TRANSACTION_REPEATABLE_READ;
+import static google.registry.persistence.transaction.TransactionManagerFactory.replicaTm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.newDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
@@ -22,6 +24,7 @@ import static google.registry.testing.DatabaseHelper.persistDeletedDomain;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.stream.Collectors.joining;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -31,6 +34,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.net.MediaType;
 import google.registry.model.tld.Tld;
@@ -43,9 +47,12 @@ import google.registry.testing.FakeClock;
 import google.registry.testing.SystemPropertyExtension;
 import google.registry.util.RegistryEnvironment;
 import java.io.IOException;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -244,14 +251,158 @@ class ExportDropListActionTest {
         Instant.parse("2020-02-01T02:01:01.999Z"),
         Instant.parse("2020-02-01T02:02:02Z"));
 
+    // TLD with custom composite days+hours AGP length (7d 12h) to verify PostgreSQL interval math
+    createTld("longagp");
+    persistResource(
+        Tld.get("longagp")
+            .asBuilder()
+            .setAddGracePeriodLength(Duration.ofDays(7).plusHours(12))
+            .setExpiryAccessPeriodTransitions(
+                ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.ENABLED))
+            .build());
+    // Deleted at exact 7d 12h AGP boundary -> AGP delete, excluded
+    persistDomainWithLifetime(
+        "long-agp-excluded.longagp",
+        Instant.parse("2020-01-24T14:02:02Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+    // Deleted 1ms after 7d 12h AGP -> eligible for XAP, included
+    persistDomainWithLifetime(
+        "long-agp-included.longagp",
+        Instant.parse("2020-01-24T14:02:01.999Z"),
+        Instant.parse("2020-02-01T02:02:02Z"));
+
     action.run();
 
     verifyExportedToDrive(
         """
         domain_name,tld,deletion_time
         agp-after.open1,open1,2020-02-01T02:02:02Z
+        long-agp-included.longagp,longagp,2020-02-01T02:02:02Z
         short-agp-included.shortagp,shortagp,2020-02-01T02:02:02Z
         """);
+  }
+
+  @Test
+  void test_repeatedAgpCreateDeleteCycling() throws Exception {
+    Instant baseTime = Instant.parse("2020-01-25T00:00:00Z");
+
+    // Earlier XAP drop followed by 20 AGP create/delete cycles -> newest AGP row supersedes drop
+    persistDomainWithLifetime(
+        "cycled-after-xap.open1", Instant.parse("2019-01-01T00:00:00Z"), baseTime);
+    for (int i = 1; i <= 20; i++) {
+      Instant cycleStart = baseTime.plus(Duration.ofHours(i));
+      persistDomainWithLifetime(
+          "cycled-after-xap.open1", cycleStart, cycleStart.plus(Duration.ofMinutes(1)));
+    }
+
+    // Earlier XAP drop + 20 AGP create/delete cycles + currently active at END_INSTANT -> excluded
+    persistDomainWithLifetime(
+        "cycled-then-active.open1", Instant.parse("2019-01-01T00:00:00Z"), baseTime);
+    for (int i = 1; i <= 20; i++) {
+      Instant cycleStart = baseTime.plus(Duration.ofHours(i));
+      persistDomainWithLifetime(
+          "cycled-then-active.open1", cycleStart, cycleStart.plus(Duration.ofMinutes(1)));
+    }
+    persistActiveDomain("cycled-then-active.open1", Instant.parse("2020-02-01T00:00:00Z"));
+
+    // 20 AGP create/delete cycles with no prior XAP drop -> excluded
+    for (int i = 1; i <= 20; i++) {
+      Instant cycleStart = baseTime.plus(Duration.ofHours(i));
+      persistDomainWithLifetime(
+          "cycled-agp-only.open1", cycleStart, cycleStart.plus(Duration.ofMinutes(1)));
+    }
+
+    // 20 AGP cycles followed by a registration held past 5-day AGP and dropped into XAP -> included
+    for (int i = 1; i <= 20; i++) {
+      Instant cycleStart = Instant.parse("2020-01-24T00:00:00Z").plus(Duration.ofMinutes(i));
+      persistDomainWithLifetime("cycled-then-xap.open1", cycleStart, cycleStart.plusSeconds(30));
+    }
+    persistDomainWithLifetime(
+        "cycled-then-xap.open1",
+        Instant.parse("2020-01-25T00:00:00Z"),
+        Instant.parse("2020-01-31T00:00:00Z"));
+
+    // 20 AGP cycles followed by a pending future deletion -> included with future deletion time
+    for (int i = 1; i <= 20; i++) {
+      Instant cycleStart = baseTime.plus(Duration.ofHours(i));
+      persistDomainWithLifetime(
+          "cycled-then-pending.open1", cycleStart, cycleStart.plus(Duration.ofMinutes(1)));
+    }
+    persistDomainWithLifetime(
+        "cycled-then-pending.open1",
+        Instant.parse("2020-01-27T00:00:00Z"),
+        Instant.parse("2020-02-08T00:00:00Z"));
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        cycled-then-pending.open1,open1,2020-02-08T00:00:00Z
+        cycled-then-xap.open1,open1,2020-01-31T00:00:00Z
+        """);
+  }
+
+  @Test
+  void test_singleXapTld() throws Exception {
+    for (String disabledTld : ImmutableSet.of("open2", "closed", "testtld")) {
+      persistResource(
+          Tld.get(disabledTld)
+              .asBuilder()
+              .setExpiryAccessPeriodTransitions(
+                  ImmutableSortedMap.of(START_INSTANT, ExpiryAccessPeriodMode.DISABLED))
+              .build());
+    }
+    persistDeletedDomain("only.open1", Instant.parse("2020-02-01T02:02:02Z"));
+    persistDeletedDomain("disabled.open2", Instant.parse("2020-02-01T02:02:02Z"));
+
+    action.run();
+
+    verifyExportedToDrive(
+        """
+        domain_name,tld,deletion_time
+        only.open1,open1,2020-02-01T02:02:02Z
+        """);
+  }
+
+  @Test
+  void test_queryPlanUsesDistinctOnAndActivePartialIndex() throws Exception {
+    persistDeletedDomain("in-xap.open1", Instant.parse("2020-02-01T02:02:02Z"));
+    persistActiveDomain("active.open1");
+
+    // Reclaim dead tuples/index bloat and refresh planner statistics left by earlier tests in the
+    // shared PostgreSQL container (which clears tables via DELETE rather than TRUNCATE), so the
+    // planner evaluates this fixture cleanly instead of picking domain_domain_name_hash or a
+    // non-partial index due to stale stats or leftover page bloat.
+    try (Connection connection = jpa.getDatabase().createConnection("");
+        Statement statement = connection.createStatement()) {
+      statement.execute("VACUUM FULL ANALYZE \"Domain\"");
+      statement.execute("VACUUM FULL ANALYZE \"Tld\"");
+    }
+
+    String plan =
+        replicaTm()
+            .transact(
+                TRANSACTION_REPEATABLE_READ,
+                () -> {
+                  replicaTm()
+                      .getEntityManager()
+                      .createNativeQuery("SET LOCAL enable_seqscan = off")
+                      .executeUpdate();
+                  try (Stream<?> rows =
+                      replicaTm()
+                          .getEntityManager()
+                          .createNativeQuery(
+                              "EXPLAIN " + ExportDropListAction.SELECT_DROP_LIST_DOMAINS_STATEMENT)
+                          .setParameter("xapTlds", ImmutableSet.of("open1", "open2"))
+                          .setParameter("xapWindowStart", NOW.minus(XAP_LENGTH))
+                          .getResultStream()) {
+                    return rows.map(Object::toString).collect(joining("\n"));
+                  }
+                });
+
+    assertThat(plan).contains("Unique");
+    assertThat(plan).contains("domain_no_duplicate_active");
   }
 
   @Test
