@@ -20,6 +20,7 @@ import static jakarta.servlet.http.HttpServletResponse.SC_FORBIDDEN;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static jakarta.servlet.http.HttpServletResponse.SC_METHOD_NOT_ALLOWED;
 import static jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND;
+import static jakarta.servlet.http.HttpServletResponse.SC_NOT_IMPLEMENTED;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 
 import com.google.common.flogger.FluentLogger;
@@ -172,7 +173,9 @@ public class RequestHandler<C> {
         .requestModule(new RequestModule(req, rsp, authResult.get()))
         .build();
     // Apply the selected Route to the component to produce an Action instance, and run it.
-    boolean success = true;
+    // Start pessimistic so that anything escaping this method (e.g. an Error, or an IOException
+    // while writing the error response) is recorded as a failure.
+    boolean success = false;
     int statusOverride = 0;
     Instant startTime = clock.now();
     try {
@@ -181,9 +184,12 @@ public class RequestHandler<C> {
         rsp.setContentType(PLAIN_TEXT_UTF_8.toString());
         rsp.getWriter().write("OK\n");
       }
+      success = true;
     } catch (HttpException e) {
       e.send(rsp);
-      success = false;
+      // HttpExceptions with non-error (2xx/3xx) codes are deliberate outcomes, e.g. RDE actions
+      // throw a 204 NoContentException to stop Cloud Tasks from retrying.
+      success = e.getResponseCode() < 400;
       statusOverride = e.getResponseCode();
     } catch (Exception e) {
       rsp.setStatus(SC_INTERNAL_SERVER_ERROR);
@@ -194,6 +200,13 @@ public class RequestHandler<C> {
       int responseStatus = rsp.getStatus();
       int status =
           responseStatus > 0 ? responseStatus : (statusOverride > 0 ? statusOverride : SC_OK);
+      if (status >= SC_INTERNAL_SERVER_ERROR && status != SC_NOT_IMPLEMENTED) {
+        // Some actions (e.g. ConsoleApiAction) catch their own exceptions and set a 5xx status
+        // instead of throwing, so server error statuses count as failures. 501 Not Implemented is
+        // excluded because it means the request asked for something we don't support, not that
+        // the server malfunctioned.
+        success = false;
+      }
       requestMetrics.record(
           Duration.between(startTime, clock.now()),
           path,
