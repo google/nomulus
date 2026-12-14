@@ -20,6 +20,7 @@ import static jakarta.servlet.http.HttpServletResponse.SC_FORBIDDEN;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static jakarta.servlet.http.HttpServletResponse.SC_METHOD_NOT_ALLOWED;
 import static jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND;
+import static jakarta.servlet.http.HttpServletResponse.SC_NOT_IMPLEMENTED;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 
 import com.google.common.flogger.FluentLogger;
@@ -199,9 +200,11 @@ public class RequestHandler<C> {
       int responseStatus = rsp.getStatus();
       int status =
           responseStatus > 0 ? responseStatus : (statusOverride > 0 ? statusOverride : SC_OK);
-      if (status >= 500) {
+      if (status >= SC_INTERNAL_SERVER_ERROR && status != SC_NOT_IMPLEMENTED) {
         // Some actions (e.g. ConsoleApiAction) catch their own exceptions and set a 5xx status
-        // instead of throwing, so any server error status counts as a failure.
+        // instead of throwing, so server error statuses count as failures. 501 Not Implemented is
+        // excluded because it means the request asked for something we don't support, not that
+        // the server malfunctioned.
         success = false;
       }
       requestMetrics.record(

@@ -552,6 +552,20 @@ public final class RequestHandlerTest {
   }
 
   @Test
+  void testHandleRequest_actionSets501Status_recordsSuccess() throws Exception {
+    when(req.getMethod()).thenReturn("GET");
+    when(req.getRequestURI()).thenReturn("/bumblebee");
+    when(requestAuthenticator.authorize(AUTH_PUBLIC.authSettings(), req))
+        .thenReturn(Optional.of(NOT_AUTHENTICATED));
+    when(rsp.getStatus()).thenReturn(501);
+
+    handler.handleRequest(req, rsp);
+
+    verify(bumblebeeTask).run();
+    assertMetric("/bumblebee", GET, AuthLevel.NONE, true, 501);
+  }
+
+  @Test
   void testHandleRequest_taskThrowsError_recordsFailure() throws Exception {
     when(req.getMethod()).thenReturn("GET");
     when(req.getRequestURI()).thenReturn("/bumblebee");
