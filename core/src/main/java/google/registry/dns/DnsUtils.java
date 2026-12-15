@@ -14,6 +14,7 @@
 
 package google.registry.dns;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static google.registry.persistence.PersistenceModule.TransactionIsolationLevel.TRANSACTION_REPEATABLE_READ;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
@@ -39,6 +40,7 @@ public final class DnsUtils {
 
   private static void requestDnsRefresh(String name, TargetType type, Duration delay) {
     tm().assertInTransaction();
+    checkArgument(!delay.isNegative(), "Negative delay is not supported: %s", delay);
     // Throws an IllegalArgumentException if the name is not under a managed TLD -- we only update
     // DNS for names that are under our management.
     String tld = Tlds.findTldForNameOrThrow(InternetDomainName.from(name)).toString();
@@ -48,6 +50,7 @@ public final class DnsUtils {
   private static void requestDnsRefresh(
       ImmutableCollection<String> names, TargetType type, Duration delay) {
     tm().assertInTransaction();
+    checkArgument(!delay.isNegative(), "Negative delay is not supported: %s", delay);
     Instant requestTime = tm().getTxTime().plus(delay);
     tm().insertAll(
             names.stream()
@@ -77,12 +80,16 @@ public final class DnsUtils {
     requestDomainDnsRefresh(names, Duration.ZERO);
   }
 
+  public static void requestHostDnsRefresh(ImmutableCollection<String> hostNames, Duration delay) {
+    requestDnsRefresh(hostNames, TargetType.HOST, delay);
+  }
+
   public static void requestHostDnsRefresh(String hostName) {
     requestDnsRefresh(hostName, TargetType.HOST, Duration.ZERO);
   }
 
   public static void requestHostDnsRefresh(ImmutableCollection<String> hostNames) {
-    requestDnsRefresh(hostNames, TargetType.HOST, Duration.ZERO);
+    requestHostDnsRefresh(hostNames, Duration.ZERO);
   }
 
   /**
