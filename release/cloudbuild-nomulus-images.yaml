@@ -15,9 +15,9 @@ steps:
   - -c
   - |
     set -e
-    bash ./release/prepare_release_tree.sh clone-internal \
+    python3 ./release/prepare_release_tree.py clone-internal \
       "${_INTERNAL_REPO_URL}" "${TAG_NAME}"
-    bash ./release/prepare_release_tree.sh merge-internal
+    python3 ./release/prepare_release_tree.py merge-internal
 # Pin the Dockerfiles by digest to this release's copy of the base image, as
 # cloudbuild-release.yaml does.
 - name: 'gcr.io/cloud-builders/gcloud'
@@ -28,7 +28,7 @@ steps:
     set -e
     ubuntu_digest=$(gcloud container images list-tags "gcr.io/${PROJECT_ID}/ubuntu2404" \
       --format='get(digest)' --filter="tags = ${TAG_NAME}")
-    bash ./release/prepare_release_tree.sh pin-base-images "${PROJECT_ID}" \
+    python3 ./release/prepare_release_tree.py pin-base-images "${PROJECT_ID}" \
       --ubuntu="@$ubuntu_digest" proxy jetty
 # Download saved Gradle distribution from GCS and install it.
 - name: 'gcr.io/${PROJECT_ID}/builder:${TAG_NAME}'

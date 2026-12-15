@@ -17,6 +17,7 @@ These aren't built in to the static code analysis tools we use (e.g. Checkstyle,
 Error Prone) so we must write them manually.
 """
 
+import glob
 import json
 import os
 import subprocess
@@ -299,12 +300,49 @@ def verify_flyway_index():
   return not success
 
 
-def verify_release_scripts():
-  """Runs unit tests for release preparation shell scripts."""
+def run_unittest_suite(directory: str) -> bool:
+  """Discovers and runs *_test.py in directory; returns True on failure."""
   result = subprocess.run(
-      ['bash', 'release/prepare_release_tree_test.sh'], check=False
+      [
+          sys.executable,
+          '-m',
+          'unittest',
+          'discover',
+          '-s',
+          directory,
+          '-p',
+          '*_test.py',
+      ],
+      check=False,
   )
-  return result.returncode != 0
+  if result.returncode != 0:
+    print(
+        f'Python unit tests failed in {directory}/ '
+        f'(exit code {result.returncode}).',
+        flush=True,
+    )
+    return True
+  return False
+
+
+def verify_config_scripts():
+  """Runs unit tests for config scripts."""
+  return run_unittest_suite('config')
+
+
+def verify_release_scripts():
+  """Runs unit tests for release scripts."""
+  failed = run_unittest_suite('release')
+  for script in sorted(glob.glob('release/*_test.sh')):
+    result = subprocess.run(['bash', script], check=False)
+    if result.returncode != 0:
+      print(
+          f'Release script test failed: {script} '
+          f'(exit code {result.returncode}).',
+          flush=True,
+      )
+      failed = True
+  return failed
 
 
 def verify_agent_scripts():
@@ -342,6 +380,7 @@ if __name__ == "__main__":
   # index is up-to-date.  It's quicker to do it here than in the unit tests:
   # when we put it here it fails fast before all of the tests are run.
   failed |= verify_flyway_index()
+  failed |= verify_config_scripts()
   failed |= verify_release_scripts()
   failed |= verify_agent_scripts()
 

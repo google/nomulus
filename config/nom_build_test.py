@@ -44,7 +44,7 @@ class FileFake(io.StringIO):
 
 class MyTest(unittest.TestCase):
 
-    def open_fake(self, filename, action='r'):
+    def open_fake(self, filename, action='r', encoding=None):
         if action == 'r':
             return io.StringIO(self.file_contents.get(filename, ''))
         elif action == 'w':
@@ -124,4 +124,6 @@ class MyTest(unittest.TestCase):
         nom_build.main(['nom_build', ':nom:generate_golden_file'])
         self.call_mock.assert_has_calls([mock.call([GRADLEW, ':db:test'])])
 
-unittest.main()
+
+if __name__ == '__main__':
+    unittest.main()
