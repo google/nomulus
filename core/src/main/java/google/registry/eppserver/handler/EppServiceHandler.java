@@ -15,6 +15,15 @@
 package google.registry.eppserver.handler;
 
 import static com.google.common.base.MoreObjects.firstNonNull;
+import static google.registry.eppserver.handler.EppThrottleResponse.RATE_LIMIT_CLOSING_MESSAGE;
+import static google.registry.eppserver.handler.EppThrottleResponse.RATE_LIMIT_MESSAGE;
+import static google.registry.eppserver.handler.EppThrottleResponse.SESSION_LIMIT_CLOSING_MESSAGE;
+import static google.registry.eppserver.handler.EppThrottleResponse.buildErrorResponse;
+import static google.registry.eppserver.handler.EppThrottleResponse.extractClientTrid;
+import static google.registry.eppserver.handler.EppThrottleResponse.newServerTrid;
+import static google.registry.eppserver.handler.EppThrottleResponse.sanitizeForLog;
+import static google.registry.model.eppoutput.Result.Code.COMMAND_USE_ERROR;
+import static google.registry.model.eppoutput.Result.Code.SESSION_LIMIT_EXCEEDED_CLOSING_CONNECTION;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_HOSTNAMES_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_PROMISE_KEY;
@@ -72,6 +81,12 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   private static final Pattern CLID_PATTERN =
       Pattern.compile("<clID>([^<]+)</clID>", Pattern.CASE_INSENSITIVE);
 
+  // Gives well-behaved clients that back off (or have a small batch of in-flight frames) clear
+  // session-preserving 2002 responses across a throttling window, while capping how many
+  // consecutive rejected frames a no-backoff client can pipeline against Netty and Valkey before
+  // paying a TCP/TLS reconnect penalty via 2502 and close.
+  @VisibleForTesting static final int MAX_CONSECUTIVE_THROTTLED_COMMANDS = 20;
+
   public static final AttributeKey<String> CLIENT_CERTIFICATE_HASH_KEY =
       AttributeKey.valueOf("CLIENT_CERTIFICATE_HASH_KEY");
 
@@ -92,10 +107,12 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   private String clientAddress;
   private String registrarId; // The clID extracted from login
   private String authenticatedRegistrarId; // The verified registrar ID after successful login
-  private String sessionCookie;
+  @VisibleForTesting String sessionCookie;
 
   private boolean ipAcquired = false;
   private boolean registrarAcquired = false;
+  private boolean closing = false;
+  private int consecutiveQuotaRejections = 0;
   private ScheduledFuture<?> preLoginTimeoutTask;
 
   @VisibleForTesting RequestHandler<?> requestHandler = RegistryServlet.component.requestHandler();
@@ -136,7 +153,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   }
 
   private void onSslHandshakeComplete(ChannelHandlerContext ctx, X509Certificate cert) {
-    if (!ctx.channel().isActive()) {
+    if (closing || !ctx.channel().isActive()) {
       return;
     }
 
@@ -160,6 +177,12 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
     // 1. Connection throttling (IP only pre-login)
     if (!localConnectionLimiter.acquireIp(clientAddress)) {
       metrics.registerQuotaRejection("epp_connection_ip", clientAddress);
+      // Do not emit a <response> before <greeting> (RFC 5730/5734). Omit raw client IP and
+      // ctx.channel() (whose toString() embeds the remote IP and port).
+      logger.atWarning().atMostEvery(10, TimeUnit.SECONDS).log(
+          "EPP connection quota exceeded"
+              + " (quota=epp_connection_ip, certHash=%s, closing=true, channelId=%s)",
+          sanitizeForLog(sslClientCertificateHash), channelId(ctx));
       closeConnection(ctx);
       return;
     }
@@ -179,7 +202,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
         ctx.executor()
             .schedule(
                 () -> {
-                  if (!registrarAcquired) {
+                  if (!registrarAcquired && !closing) {
                     logger.atWarning().log(
                         "EPP login timeout expired for channel %s, closing connection",
                         ctx.channel());
@@ -192,24 +215,29 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
     metrics.registerActiveConnection("epp", sslClientCertificateHash, ctx.channel());
 
-    // 2. Trigger initial EPP <greeting>
-    handleEppFrame(ctx, Unpooled.wrappedBuffer(helloBytes));
+    // 2. Trigger initial EPP <greeting>, bypassing command quota and clID extraction for this
+    // server-generated <hello> so an exhausted pre-login cert-hash bucket cannot drop the
+    // connection before <greeting> or emit a <response> instead of <greeting> (RFC 5730 section
+    // 2.4). Connection-level IP limits and the TLS handshake still gate new connections.
+    dispatchEppFrame(ctx, new String(helloBytes, UTF_8));
   }
 
   @Override
   protected void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
-    handleEppFrame(ctx, frame);
-  }
-
-  private void handleEppFrame(ChannelHandlerContext ctx, ByteBuf frame) {
-    String xml = frame.toString(UTF_8);
-
-    extractRegistrarId(xml);
-
-    if (!acquireCommandQuota(ctx)) {
+    // Drop pipelined frames already queued on the handler executor after closing begins, without
+    // calling the quota manager, dispatching to the servlet, or writing additional responses.
+    if (closing) {
       return;
     }
+    String xml = frame.toString(UTF_8);
+    extractRegistrarId(xml);
+    if (!acquireCommandQuota(ctx, xml)) {
+      return;
+    }
+    dispatchEppFrame(ctx, xml);
+  }
 
+  private void dispatchEppFrame(ChannelHandlerContext ctx, String xml) {
     FakeHttpServletRequest req = buildServletRequest(xml);
     FakeHttpServletResponse rsp = new FakeHttpServletResponse();
     String traceId =
@@ -219,7 +247,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
     setCurrentRequest("POST", "/_dr/epp", "Netty-EPP", "EPP/1.0");
     try {
       requestHandler.handleRequest(req, rsp);
-      processServletResponse(ctx, rsp);
+      processServletResponse(ctx, xml, rsp);
     } catch (Exception e) {
       logger.atSevere().withCause(e).log("Internal EPP processing error");
       closeConnection(ctx);
@@ -239,17 +267,67 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
     }
   }
 
-  private boolean acquireCommandQuota(ChannelHandlerContext ctx) {
+  private boolean acquireCommandQuota(ChannelHandlerContext ctx, String xml) {
     String throttleId =
         (authenticatedRegistrarId != null) ? authenticatedRegistrarId : sslClientCertificateHash;
-    if (throttleId != null) {
-      if (!commandQuotaManager.acquireQuota(throttleId)) {
-        metrics.registerQuotaRejection("epp_command", throttleId);
-        closeConnection(ctx);
-        return false;
-      }
+    if (throttleId == null) {
+      return true;
     }
-    return true;
+    if (commandQuotaManager.acquireQuota(throttleId)) {
+      consecutiveQuotaRejections = 0;
+      return true;
+    }
+    consecutiveQuotaRejections++;
+    boolean shouldClose = consecutiveQuotaRejections >= MAX_CONSECUTIVE_THROTTLED_COMMANDS;
+    metrics.registerQuotaRejection("epp_command", throttleId);
+    Optional<String> clTrid = extractClientTrid(xml);
+    String svTrid = newServerTrid();
+    String safeRegistrar =
+        sanitizeForLog(firstNonNull(authenticatedRegistrarId, "unauthenticated"));
+    String safeCertHash = sanitizeForLog(firstNonNull(sslClientCertificateHash, "unknown"));
+    String safeClTrid = sanitizeForLog(clTrid.orElse("none"));
+    // Keep separate log sites so a flood of 2002 warnings cannot suppress 2502 close warnings
+    // while keeping rate-limit cardinality bounded (Flogger 0.7.4 lacks LogPerBucketingStrategy).
+    // Omit raw XML, raw client IP, and ctx.channel() (whose toString() embeds remote IP/port).
+    if (shouldClose) {
+      logger.atWarning().atMostEvery(10, TimeUnit.SECONDS).log(
+          "EPP command quota exceeded; closing connection"
+              + " (quota=epp_command, registrar=%s, certHash=%s, code=%d, clTRID=%s, svTRID=%s,"
+              + " consecutive=%d, closing=true, channelId=%s)",
+          safeRegistrar,
+          safeCertHash,
+          SESSION_LIMIT_EXCEEDED_CLOSING_CONNECTION.code,
+          safeClTrid,
+          svTrid,
+          consecutiveQuotaRejections,
+          channelId(ctx));
+      ByteBuf out =
+          Unpooled.wrappedBuffer(
+              buildErrorResponse(
+                  SESSION_LIMIT_EXCEEDED_CLOSING_CONNECTION,
+                  RATE_LIMIT_CLOSING_MESSAGE,
+                  clTrid,
+                  svTrid));
+      writeAndClose(ctx, out);
+    } else {
+      logger.atWarning().atMostEvery(10, TimeUnit.SECONDS).log(
+          "EPP command quota exceeded"
+              + " (quota=epp_command, registrar=%s, certHash=%s, code=%d, clTRID=%s, svTRID=%s,"
+              + " consecutive=%d, closing=false, channelId=%s)",
+          safeRegistrar,
+          safeCertHash,
+          COMMAND_USE_ERROR.code,
+          safeClTrid,
+          svTrid,
+          consecutiveQuotaRejections,
+          channelId(ctx));
+      ByteBuf out =
+          Unpooled.wrappedBuffer(
+              buildErrorResponse(COMMAND_USE_ERROR, RATE_LIMIT_MESSAGE, clTrid, svTrid));
+      @SuppressWarnings("unused")
+      Future<?> unusedFuture = ctx.writeAndFlush(out);
+    }
+    return false;
   }
 
   private FakeHttpServletRequest buildServletRequest(String xml) {
@@ -273,59 +351,100 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
     return req;
   }
 
-  private void processServletResponse(ChannelHandlerContext ctx, FakeHttpServletResponse rsp) {
-    String setCookie = rsp.getHeader("Set-Cookie");
-    if (setCookie != null) {
-      sessionCookie = setCookie;
-    }
-
+  private void processServletResponse(
+      ChannelHandlerContext ctx, String xml, FakeHttpServletResponse rsp) {
+    boolean shouldClose = "close".equals(rsp.getHeader(ProxyHttpHeaders.EPP_SESSION));
     String authRegistrarId = rsp.getHeader(ProxyHttpHeaders.LOGGED_IN_REGISTRAR);
-    if (authRegistrarId != null && !registrarAcquired) {
+    if (!shouldClose && authRegistrarId != null && !registrarAcquired) {
       logger.atInfo().log("Registrar %s successfully authenticated", authRegistrarId);
       if (!localConnectionLimiter.acquireRegistrar(authRegistrarId)) {
-        logger.atWarning().log(
-            "Registrar %s exceeded concurrent connection limit, closing connection",
-            authRegistrarId);
         metrics.registerQuotaRejection("epp_connection_registrar", authRegistrarId);
-        closeConnection(ctx);
+        Optional<String> clTrid = extractClientTrid(xml);
+        String svTrid = newServerTrid();
+        logger.atWarning().atMostEvery(10, TimeUnit.SECONDS).log(
+            "EPP connection quota exceeded"
+                + " (quota=epp_connection_registrar, registrar=%s, certHash=%s, code=%d,"
+                + " clTRID=%s, svTRID=%s, closing=true, channelId=%s)",
+            sanitizeForLog(authRegistrarId),
+            sanitizeForLog(firstNonNull(sslClientCertificateHash, "unknown")),
+            SESSION_LIMIT_EXCEEDED_CLOSING_CONNECTION.code,
+            sanitizeForLog(clTrid.orElse("none")),
+            svTrid,
+            channelId(ctx));
+        ByteBuf out =
+            Unpooled.wrappedBuffer(
+                buildErrorResponse(
+                    SESSION_LIMIT_EXCEEDED_CLOSING_CONNECTION,
+                    SESSION_LIMIT_CLOSING_MESSAGE,
+                    clTrid,
+                    svTrid));
+        writeAndClose(ctx, out);
         return;
       }
       registrarAcquired = true;
       authenticatedRegistrarId = authRegistrarId;
       registrarId = authRegistrarId;
-
-      // Cancel pre-login timeout task
-      if (preLoginTimeoutTask != null) {
-        preLoginTimeoutTask.cancel(false);
-        preLoginTimeoutTask = null;
+      // Release the pre-login IP slot immediately so maxConnectionsPerIp strictly bounds
+      // unauthenticated connections. Keep clientAddress populated for Nomulus-Client-Address.
+      if (ipAcquired) {
+        localConnectionLimiter.releaseIp(clientAddress);
+        ipAcquired = false;
       }
+      cancelPreLoginTimeout();
+    }
+
+    // Store the session cookie only after acquireRegistrar succeeds so a rejected login never
+    // retains an authenticated session.
+    String setCookie = rsp.getHeader("Set-Cookie");
+    if (setCookie != null) {
+      sessionCookie = setCookie;
     }
 
     ByteBuf out = Unpooled.wrappedBuffer(rsp.getPayload());
-    if ("close".equals(rsp.getHeader(ProxyHttpHeaders.EPP_SESSION))) {
-      @SuppressWarnings("unused")
-      Future<?> unusedFuture = ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
+    if (shouldClose) {
+      writeAndClose(ctx, out);
     } else {
       @SuppressWarnings("unused")
       Future<?> unusedFuture = ctx.writeAndFlush(out);
     }
   }
 
+  private void writeAndClose(ChannelHandlerContext ctx, ByteBuf out) {
+    closing = true;
+    cancelPreLoginTimeout();
+    ctx.channel().config().setAutoRead(false);
+    @SuppressWarnings("unused")
+    Future<?> unusedFuture = ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
+  }
+
   private void closeConnection(ChannelHandlerContext ctx) {
+    closing = true;
+    cancelPreLoginTimeout();
     @SuppressWarnings("unused")
     Future<?> unusedFuture = ctx.close();
   }
 
-  @Override
-  public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+  private void cancelPreLoginTimeout() {
     if (preLoginTimeoutTask != null) {
       preLoginTimeoutTask.cancel(false);
       preLoginTimeoutTask = null;
     }
+  }
+
+  private static String channelId(ChannelHandlerContext ctx) {
+    return ctx.channel().id().asShortText();
+  }
+
+  @Override
+  public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+    closing = true;
+    cancelPreLoginTimeout();
     if (registrarAcquired) {
+      registrarAcquired = false;
       localConnectionLimiter.releaseRegistrar(authenticatedRegistrarId);
     }
     if (ipAcquired) {
+      ipAcquired = false;
       localConnectionLimiter.releaseIp(clientAddress);
     }
     super.channelInactive(ctx);

@@ -24,6 +24,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import com.google.common.flogger.FluentLogger;
 import com.google.common.net.MediaType;
 import google.registry.model.eppoutput.EppOutput;
+import google.registry.model.eppoutput.Result.Code;
 import google.registry.request.Response;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.StopwatchLogger;
@@ -69,11 +70,10 @@ public class EppRequestHandler {
       // a non-OK status (400) is if we fail to muster even an EPP error response message. In that
       // case it's better to close the connection than to return garbage.
       response.setStatus(SC_OK);
-      // Per RFC 5734, a server receiving a logout command must end the EPP session and close the
-      // TCP connection. Since the app itself only gets HttpServletRequest and is not aware of TCP
-      // sessions, it simply sets the HTTP response header to indicate the connection should be
-      // closed by the proxy. Whether the EPP proxy actually terminates the connection with the
-      // client is up to its implementation.
+      // Per RFC 5730 section 3 and RFC 5734 section 2, a server returning 1500 (logout) or a 25xx
+      // session-ending error must end the EPP session and close the TCP connection. Since the app
+      // itself only gets HttpServletRequest and is not aware of TCP sessions, it sets the HTTP
+      // response header to indicate the connection should be closed by the EPP transport layer.
       // See: https://tools.ietf.org/html/rfc5734#section-2
       String authRegistrarId = null;
       try {
@@ -84,9 +84,11 @@ public class EppRequestHandler {
       if (authRegistrarId != null) {
         response.setHeader(ProxyHttpHeaders.LOGGED_IN_REGISTRAR, authRegistrarId);
       }
-      if (eppOutput.isResponse()
-          && eppOutput.getResponse().getResult().getCode() == SUCCESS_AND_CLOSE) {
-        response.setHeader(ProxyHttpHeaders.EPP_SESSION, "close");
+      if (eppOutput.isResponse()) {
+        Code resultCode = eppOutput.getResponse().getResult().getCode();
+        if (resultCode == SUCCESS_AND_CLOSE || resultCode.code >= 2500) {
+          response.setHeader(ProxyHttpHeaders.EPP_SESSION, "close");
+        }
       }
     } catch (Exception e) {
       logger.atWarning().withCause(e).log("handleEppCommand general exception.");
