@@ -57,6 +57,49 @@ class EppServerQuotaManagerTest {
   }
 
   @Test
+  void testIsBlocked_positiveQuota() {
+    assertThat(manager.isBlocked("user1")).isFalse();
+    assertThat(manager.isBlocked("user2")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testIsBlocked_defaultZero() {
+    quotaConfig.defaultQuota.tokenAmount = 0;
+    manager = new EppServerQuotaManager(quotaConfig, quotaManager);
+
+    assertThat(manager.isBlocked("user2")).isTrue();
+    assertThat(manager.isBlocked("user1")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testIsBlocked_customZero() {
+    quotaConfig.customQuota.get(0).tokenAmount = 0;
+    manager = new EppServerQuotaManager(quotaConfig, quotaManager);
+
+    assertThat(manager.isBlocked("user1")).isTrue();
+    assertThat(manager.isBlocked("user2")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testIsBlocked_unlimited() {
+    quotaConfig.defaultQuota.tokenAmount = -1;
+    manager = new EppServerQuotaManager(quotaConfig, quotaManager);
+
+    assertThat(manager.isBlocked("user2")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testHasCustomQuota() {
+    assertThat(manager.hasCustomQuota("user1")).isTrue();
+    assertThat(manager.hasCustomQuota("user2")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
   void testAcquireQuota_defaultQuota() {
     when(quotaManager.acquireQuota("user2", 10, Duration.ofMinutes(1))).thenReturn(true);
 
@@ -78,6 +121,24 @@ class EppServerQuotaManagerTest {
     manager = new EppServerQuotaManager(quotaConfig, quotaManager);
 
     assertThat(manager.acquireQuota("user2")).isTrue();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testAcquireQuota_defaultZero() {
+    quotaConfig.defaultQuota.tokenAmount = 0;
+    manager = new EppServerQuotaManager(quotaConfig, quotaManager);
+
+    assertThat(manager.acquireQuota("user2")).isFalse();
+    verifyNoInteractions(quotaManager);
+  }
+
+  @Test
+  void testAcquireQuota_customZero() {
+    quotaConfig.customQuota.get(0).tokenAmount = 0;
+    manager = new EppServerQuotaManager(quotaConfig, quotaManager);
+
+    assertThat(manager.acquireQuota("user1")).isFalse();
     verifyNoInteractions(quotaManager);
   }
 
