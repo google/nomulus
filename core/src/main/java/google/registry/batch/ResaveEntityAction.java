@@ -73,22 +73,29 @@ public class ResaveEntityAction implements Runnable {
   public void run() {
     logger.atInfo().log(
         "Re-saving entity %s which was enqueued at %s.", resourceKey, requestedTime);
-    tm().transact(
-            () -> {
-              Optional<EppResource> entity =
-                  tm().loadByKeyIfPresent(VKey.createEppVKeyFromString(resourceKey));
-              if (entity.isEmpty()) {
-                logger.atSevere().log(
-                    "Could not re-save entity %s because it does not exist; failing permanently.",
-                    resourceKey);
-                return;
-              }
-              tm().put(entity.get().cloneProjectedAtTime(tm().getTxTime()));
-              if (!resaveTimes.isEmpty()) {
-                asyncTaskEnqueuer.enqueueAsyncResave(
-                    VKey.createEppVKeyFromString(resourceKey), requestedTime, resaveTimes);
-              }
-            });
+    VKey<EppResource> entityKey = VKey.createEppVKeyFromString(resourceKey);
+    Optional<Instant> resavedAt =
+        tm().transact(
+                () -> {
+                  Optional<EppResource> entity = tm().loadByKeyIfPresent(entityKey);
+                  if (entity.isEmpty()) {
+                    logger.atSevere().log(
+                        "Could not re-save entity %s because it does not exist; failing"
+                            + " permanently.",
+                        resourceKey);
+                    return Optional.empty();
+                  }
+                  Instant now = tm().getTxTime();
+                  tm().put(entity.get().cloneProjectedAtTime(now));
+                  return Optional.of(now);
+                });
+    resavedAt.ifPresent(
+        now -> {
+          ImmutableSortedSet<Instant> remainingResaveTimes = resaveTimes.tailSet(now, false);
+          if (!remainingResaveTimes.isEmpty()) {
+            asyncTaskEnqueuer.enqueueAsyncResave(entityKey, now, remainingResaveTimes);
+          }
+        });
     response.setPayload("Entity re-saved.");
   }
 }
