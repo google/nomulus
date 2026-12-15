@@ -266,6 +266,7 @@ public final class RdeStagingAction implements Runnable {
     }
     ValidationMode validationMode = lenient ? LENIENT : STRICT;
     ImmutableList.Builder<String> jobNameBuilder = new ImmutableList.Builder<>();
+    ImmutableList.Builder<String> errorMessageBuilder = new ImmutableList.Builder<>();
     pendings.values().stream()
         .collect(toImmutableSetMultimap(PendingDeposit::watermark, identity()))
         .asMap()
@@ -317,13 +318,24 @@ public final class RdeStagingAction implements Runnable {
                 jobNameBuilder.add(launchResponse.getJob().getId());
               } catch (IOException e) {
                 logger.atWarning().withCause(e).log("Pipeline Launch failed");
-                response.setStatus(SC_INTERNAL_SERVER_ERROR);
-                response.setPayload(String.format("Pipeline launch failed: %s", e.getMessage()));
+                errorMessageBuilder.add(
+                    String.format("Pipeline launch failed: %s", e.getMessage()));
               }
             });
+    ImmutableList<String> errorMessages = errorMessageBuilder.build();
+    ImmutableList<String> jobNames = jobNameBuilder.build();
+    if (!errorMessages.isEmpty()) {
+      response.setStatus(SC_INTERNAL_SERVER_ERROR);
+      String errorPayload = Joiner.on("; ").join(errorMessages);
+      if (!jobNames.isEmpty()) {
+        errorPayload =
+            String.format("%s (launched: %s)", errorPayload, Joiner.on(", ").join(jobNames));
+      }
+      response.setPayload(errorPayload);
+      return;
+    }
     response.setStatus(SC_OK);
-    response.setPayload(
-        String.format("Launched RDE pipeline: %s", Joiner.on(", ").join(jobNameBuilder.build())));
+    response.setPayload(String.format("Launched RDE pipeline: %s", Joiner.on(", ").join(jobNames)));
   }
 
   private ImmutableSetMultimap<String, PendingDeposit> getStandardPendingDeposits() {
