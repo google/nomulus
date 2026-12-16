@@ -30,6 +30,7 @@ import static google.registry.util.DateTimeUtils.minusDays;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -73,6 +74,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
@@ -81,6 +83,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
+import okhttp3.Dns;
+import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -299,6 +303,42 @@ public class UploadBsaUnavailableDomainsActionTest {
         .sendNotification(
             "BSA daily upload found no domains to upload",
             "This is unexpected. Please investigate.");
+  }
+
+  @Test
+  void ipv4OnlyDns_filtersOutIpv6Addresses() throws Exception {
+    InetAddress ipv6First = InetAddress.getByName("2001:db8::1");
+    InetAddress ipv4First = InetAddress.getByName("192.0.2.1");
+    InetAddress ipv6Second = InetAddress.getByName("2001:db8::2");
+    InetAddress ipv4Second = InetAddress.getByName("198.51.100.2");
+    Dns delegate = hostname -> ImmutableList.of(ipv6First, ipv4First, ipv6Second, ipv4Second);
+
+    assertThat(UploadBsaUnavailableDomainsAction.ipv4OnlyDns(delegate).lookup("example.com"))
+        .containsExactly(ipv4First, ipv4Second)
+        .inOrder();
+  }
+
+  @Test
+  void ipv4OnlyDns_ipv6OnlyHost_throwsUnknownHostException() throws Exception {
+    Dns delegate = hostname -> ImmutableList.of(InetAddress.getByName("2001:db8::1"));
+
+    UnknownHostException thrown =
+        assertThrows(
+            UnknownHostException.class,
+            () -> UploadBsaUnavailableDomainsAction.ipv4OnlyDns(delegate).lookup("example.com"));
+    assertThat(thrown).hasMessageThat().contains("example.com");
+  }
+
+  @Test
+  void createHttpClient_disablesFastFallbackAndFiltersIpv6() throws Exception {
+    InetAddress ipv6 = InetAddress.getByName("2001:db8::1");
+    InetAddress ipv4 = InetAddress.getByName("192.0.2.1");
+    OkHttpClient client =
+        UploadBsaUnavailableDomainsAction.createHttpClient(
+            hostname -> ImmutableList.of(ipv6, ipv4));
+
+    assertThat(client.fastFallback()).isFalse();
+    assertThat(client.dns().lookup("example.com")).containsExactly(ipv4);
   }
 
   private TestServer startTestServer() throws Exception {

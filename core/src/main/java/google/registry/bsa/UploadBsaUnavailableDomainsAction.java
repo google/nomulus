@@ -52,9 +52,13 @@ import java.io.OutputStreamWriter;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.Writer;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.zip.GZIPOutputStream;
+import okhttp3.Dns;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
@@ -166,7 +170,7 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
       String sha512Hash = sha512Hasher.hash().toString();
 
       String filename = createFilename(runTime);
-      OkHttpClient client = new OkHttpClient().newBuilder().build();
+      OkHttpClient client = createHttpClient(Dns.SYSTEM);
 
       RequestBody body =
           new MultipartBody.Builder()
@@ -219,6 +223,23 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
       response.setPayload("Error while attempting to upload to BSA: " + e.getMessage());
       return false;
     }
+  }
+
+  static OkHttpClient createHttpClient(Dns delegateDns) {
+    return new OkHttpClient.Builder().dns(ipv4OnlyDns(delegateDns)).fastFallback(false).build();
+  }
+
+  static Dns ipv4OnlyDns(Dns delegate) {
+    return hostname -> {
+      ImmutableList<InetAddress> ipv4Addresses =
+          delegate.lookup(hostname).stream()
+              .filter(Inet4Address.class::isInstance)
+              .collect(toImmutableList());
+      if (ipv4Addresses.isEmpty()) {
+        throw new UnknownHostException("No IPv4 addresses found for " + hostname);
+      }
+      return ipv4Addresses;
+    };
   }
 
   private static String createFilename(Instant runTime) {
