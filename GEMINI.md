@@ -46,6 +46,12 @@ Core mandates, architectural patterns, and conventions for Nomulus. Review the w
 - **Visibility:** Never write `/* package */`; leave the modifier blank for package-private.
 - **Kubernetes JVM Flags:** When changing `JDK_JAVA_OPTIONS`, update every container in every manifest under `jetty/kubernetes/` and `proxy/kubernetes/` (some deployments have multiple containers) so all pods and rollbacks stay in parity.
 - **Node Version:** Keep the `node` block in the root `build.gradle` and the Node install in `release/builder/build.sh` on the same version.
+- **Release Scripts:** Write new `release/` scripts over ~50-100 lines, or any
+  with loops, retries, JSON, HTTP, or non-trivial parsing, in stdlib-only
+  Python 3 (3.9-compatible, no new third-party dependencies) with `unittest`
+  tests named `*_test.py` (auto-discovered by `config/presubmits.py`). Reuse
+  `release/polling.py` for polling loops, and keep Bash only for short linear
+  wrappers.
 
 ### 6. Explicit State Machines and Lifecycle Design
 - **Model Multi-Step Lifecycles Explicitly:** Whenever an entity, protocol handler, async pipeline, or UI flow has 3+ states or coupled lifecycle fields (status sets + nullable timestamps, Netty connection phases, multi-step cron/Beam/GCS stages, or Angular view/edit/async states), model states and legal transitions explicitly using native language constructs—Java 25 `sealed interface` + `record` + exhaustive `switch`, Guava `ImmutableMultimap`/`ImmutableTable` transition maps, or Angular Signal discriminated unions rendered via `@switch`. Do not add third-party FSM frameworks, scatter state across orthogonal booleans or nullable timestamp constellations, or gate stage transitions with ordinal `Enum.compareTo`.
