@@ -16,14 +16,10 @@ package google.registry.model.eppcommon;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Maps.uniqueIndex;
-import static google.registry.model.common.FeatureFlag.FeatureName.FEE_EXTENSION_1_DOT_0_IN_PROD;
-import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import google.registry.model.common.FeatureFlag;
 import google.registry.model.domain.fee06.FeeCheckCommandExtensionV06;
 import google.registry.model.domain.fee06.FeeCheckResponseExtensionV06;
 import google.registry.model.domain.fee11.FeeCheckCommandExtensionV11;
@@ -38,8 +34,6 @@ import google.registry.model.domain.rgp.RgpUpdateExtension;
 import google.registry.model.domain.secdns.SecDnsCreateExtension;
 import google.registry.model.eppinput.EppInput.CommandExtension;
 import google.registry.model.eppoutput.EppResponse.ResponseExtension;
-import google.registry.util.NonFinalForTesting;
-import google.registry.util.RegistryEnvironment;
 import jakarta.xml.bind.annotation.XmlSchema;
 import java.util.EnumSet;
 
@@ -55,7 +49,6 @@ public class ProtocolDefinition {
   /** Enum representing which environments should have which service extensions enabled. */
   private enum ServiceExtensionVisibility {
     ALL,
-    FEE_1_DOT_0_EXTENSION_VISIBILITY,
     NONE
   }
 
@@ -79,7 +72,7 @@ public class ProtocolDefinition {
     FEE_1_00(
         FeeCheckCommandExtensionStdV1.class,
         FeeCheckResponseExtensionStdV1.class,
-        ServiceExtensionVisibility.FEE_1_DOT_0_EXTENSION_VISIBILITY),
+        ServiceExtensionVisibility.ALL),
     METADATA_1_0(MetadataExtension.class, null, ServiceExtensionVisibility.NONE);
 
     private final Class<? extends CommandExtension> commandExtensionClass;
@@ -135,9 +128,6 @@ public class ProtocolDefinition {
     public boolean isVisible() {
       return switch (visibility) {
         case ALL -> true;
-        case FEE_1_DOT_0_EXTENSION_VISIBILITY ->
-            !RegistryEnvironment.get().equals(RegistryEnvironment.PRODUCTION)
-                || tm().transact(() -> FeatureFlag.isActiveNow(FEE_EXTENSION_1_DOT_0_IN_PROD));
         case NONE -> false;
       };
     }
@@ -157,25 +147,14 @@ public class ProtocolDefinition {
   }
 
   /** A set of all the visible extension URIs. */
-  // TODO(gbrodman): make this final when we can actually remove the old fee extensions and aren't
-  // relying on switching by environment
-  @NonFinalForTesting private static ImmutableSet<String> visibleServiceExtensionUris;
-
-  static {
-    reloadServiceExtensionUris();
-  }
+  private static final ImmutableSet<String> visibleServiceExtensionUris =
+      EnumSet.allOf(ServiceExtension.class).stream()
+          .filter(ServiceExtension::isVisible)
+          .map(ServiceExtension::getUri)
+          .collect(toImmutableSet());
 
   /** Return the set of all visible service extension URIs. */
   public static ImmutableSet<String> getVisibleServiceExtensionUris() {
     return visibleServiceExtensionUris;
-  }
-
-  @VisibleForTesting
-  public static void reloadServiceExtensionUris() {
-    visibleServiceExtensionUris =
-        EnumSet.allOf(ServiceExtension.class).stream()
-            .filter(ServiceExtension::isVisible)
-            .map(ServiceExtension::getUri)
-            .collect(toImmutableSet());
   }
 }
