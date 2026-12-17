@@ -15,6 +15,8 @@
 package google.registry.eppserver.handler;
 
 import static com.google.common.base.MoreObjects.firstNonNull;
+import static google.registry.eppserver.metric.EppPrometheusMetrics.classifyStatusCode;
+import static google.registry.eppserver.metric.EppPrometheusMetrics.extractCommand;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_CHAIN_VALIDATED_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_HOSTNAMES_KEY;
 import static google.registry.networking.handler.SslServerInitializer.CLIENT_CERTIFICATE_PROMISE_KEY;
@@ -29,11 +31,13 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.flogger.FluentLogger;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.eppserver.EppProtocolModule.CommandQuota;
+import google.registry.eppserver.metric.EppPrometheusMetrics;
 import google.registry.eppserver.metric.FrontendMetrics;
 import google.registry.eppserver.quota.EppServerQuotaManager;
 import google.registry.eppserver.quota.LocalConnectionLimiter;
 import google.registry.module.RegistryServlet;
 import google.registry.request.RequestHandler;
+import google.registry.util.Clock;
 import google.registry.util.FakeHttpServletRequest;
 import google.registry.util.FakeHttpServletResponse;
 import google.registry.util.ProxyHttpHeaders;
@@ -51,6 +55,8 @@ import jakarta.inject.Named;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -80,6 +86,8 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
   private final byte[] helloBytes;
   private final FrontendMetrics metrics;
+  private final EppPrometheusMetrics prometheusMetrics;
+  private final Clock clock;
   private final LocalConnectionLimiter localConnectionLimiter;
   private final EppServerQuotaManager commandQuotaManager;
   private final Supplier<String> idTokenSupplier;
@@ -104,6 +112,8 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   public EppServiceHandler(
       @Named("hello") byte[] helloBytes,
       FrontendMetrics metrics,
+      EppPrometheusMetrics prometheusMetrics,
+      Clock clock,
       LocalConnectionLimiter localConnectionLimiter,
       @CommandQuota EppServerQuotaManager commandQuotaManager,
       @Named("idToken") Supplier<String> idTokenSupplier,
@@ -111,6 +121,8 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
       @Config("eppServerPreLoginReadTimeoutSeconds") int preLoginReadTimeoutSeconds) {
     this.helloBytes = helloBytes.clone();
     this.metrics = metrics;
+    this.prometheusMetrics = prometheusMetrics;
+    this.clock = clock;
     this.localConnectionLimiter = localConnectionLimiter;
     this.commandQuotaManager = commandQuotaManager;
     this.idTokenSupplier = idTokenSupplier;
@@ -202,25 +214,33 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   }
 
   private void handleEppFrame(ChannelHandlerContext ctx, ByteBuf frame) {
+    Instant startTime = clock.now();
     String xml = frame.toString(UTF_8);
+    String command = extractCommand(xml);
 
     extractRegistrarId(xml);
 
     if (!acquireCommandQuota(ctx)) {
+      prometheusMetrics.recordRequest(command, "429", Duration.between(startTime, clock.now()));
       return;
     }
 
-    FakeHttpServletRequest req = buildServletRequest(xml);
-    FakeHttpServletResponse rsp = new FakeHttpServletResponse();
     String traceId =
         String.format(
             "projects/%s/traces/%s", projectId, UUID.randomUUID().toString().replace("-", ""));
     setCurrentTraceId(traceId);
     setCurrentRequest("POST", "/_dr/epp", "Netty-EPP", "EPP/1.0");
     try {
+      FakeHttpServletRequest req = buildServletRequest(xml);
+      FakeHttpServletResponse rsp = new FakeHttpServletResponse();
       requestHandler.handleRequest(req, rsp);
-      processServletResponse(ctx, rsp);
+      byte[] payload = rsp.getPayload();
+      boolean accepted = processServletResponse(ctx, rsp, payload);
+      String statusCode = accepted ? classifyStatusCode(rsp.getStatus(), payload) : "429";
+      prometheusMetrics.recordRequest(
+          command, statusCode, Duration.between(startTime, clock.now()));
     } catch (Exception e) {
+      prometheusMetrics.recordRequest(command, "500", Duration.between(startTime, clock.now()));
       logger.atSevere().withCause(e).log("Internal EPP processing error");
       closeConnection(ctx);
     } finally {
@@ -273,7 +293,8 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
     return req;
   }
 
-  private void processServletResponse(ChannelHandlerContext ctx, FakeHttpServletResponse rsp) {
+  private boolean processServletResponse(
+      ChannelHandlerContext ctx, FakeHttpServletResponse rsp, byte[] payload) {
     String setCookie = rsp.getHeader("Set-Cookie");
     if (setCookie != null) {
       sessionCookie = setCookie;
@@ -288,7 +309,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
             authRegistrarId);
         metrics.registerQuotaRejection("epp_connection_registrar", authRegistrarId);
         closeConnection(ctx);
-        return;
+        return false;
       }
       registrarAcquired = true;
       authenticatedRegistrarId = authRegistrarId;
@@ -301,7 +322,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
       }
     }
 
-    ByteBuf out = Unpooled.wrappedBuffer(rsp.getPayload());
+    ByteBuf out = Unpooled.wrappedBuffer(payload);
     if ("close".equals(rsp.getHeader(ProxyHttpHeaders.EPP_SESSION))) {
       @SuppressWarnings("unused")
       Future<?> unusedFuture = ctx.writeAndFlush(out).addListener(ChannelFutureListener.CLOSE);
@@ -309,6 +330,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
       @SuppressWarnings("unused")
       Future<?> unusedFuture = ctx.writeAndFlush(out);
     }
+    return true;
   }
 
   private void closeConnection(ChannelHandlerContext ctx) {
