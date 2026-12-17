@@ -52,9 +52,13 @@ import java.io.OutputStreamWriter;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.Writer;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.zip.GZIPOutputStream;
+import okhttp3.Dns;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
 import okhttp3.OkHttpClient;
@@ -94,6 +98,7 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
   String gcsBucket;
 
   String apiUrl;
+  Dns dns = Dns.SYSTEM;
   BsaEmailSender emailSender;
 
   google.registry.request.Response response;
@@ -166,51 +171,54 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
       String sha512Hash = sha512Hasher.hash().toString();
 
       String filename = createFilename(runTime);
-      OkHttpClient client = new OkHttpClient().newBuilder().build();
+      OkHttpClient client = createHttpClient(dns);
 
-      RequestBody body =
-          new MultipartBody.Builder()
-              .setType(MultipartBody.FORM)
-              .addFormDataPart(
-                  "zone",
-                  null,
-                  RequestBody.create(
-                      String.format("{\"checkSum\": \"%s\"}", sha512Hash).getBytes(US_ASCII),
-                      MediaType.parse("application/json")))
-              .addFormDataPart(
-                  "file",
-                  String.format("%s.gz", filename),
-                  new StreamingRequestBody(
-                      gzippedStream(unavailableDomains),
-                      MediaType.parse("application/octet-stream")))
-              .build();
+      try (InputStream gzippedDomains = gzippedStream(unavailableDomains)) {
+        RequestBody body =
+            new MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "zone",
+                    null,
+                    RequestBody.create(
+                        String.format("{\"checkSum\": \"%s\"}", sha512Hash).getBytes(US_ASCII),
+                        MediaType.parse("application/json")))
+                .addFormDataPart(
+                    "file",
+                    String.format("%s.gz", filename),
+                    new StreamingRequestBody(
+                        gzippedDomains, MediaType.parse("application/octet-stream")))
+                .build();
 
-      Request request =
-          new Request.Builder()
-              .url(apiUrl)
-              .method("POST", body)
-              .addHeader("Authorization", "Bearer " + bsaCredential.getAuthToken())
-              .build();
+        Request request =
+            new Request.Builder()
+                .url(apiUrl)
+                .method("POST", body)
+                .addHeader("Authorization", "Bearer " + bsaCredential.getAuthToken())
+                .build();
 
-      logger.atInfo().log(
-          "Uploading unavailable domains list %s to %s with hash %s", filename, apiUrl, sha512Hash);
-      try (Response uploadResponse = client.newCall(request).execute()) {
-        String responseBody =
-            uploadResponse.body() == null ? "(none)" : uploadResponse.body().string();
-        if (!uploadResponse.isSuccessful()) {
-          String sanitizedResponseBody = responseBody.replace('\r', '_').replace('\n', '_');
-          logger.atSevere().log(
-              "Failed to upload unavailable domains to BSA: status code %d from server: %s",
-              uploadResponse.code(), sanitizedResponseBody);
-          response.setStatus(SC_INTERNAL_SERVER_ERROR);
-          response.setPayload(
-              String.format(
-                  "BSA upload failed with status code %d: %s",
-                  uploadResponse.code(), responseBody));
-          return false;
-        }
         logger.atInfo().log(
-            "Received response with code %s from server: %s", uploadResponse.code(), responseBody);
+            "Uploading unavailable domains list %s to %s with hash %s",
+            filename, apiUrl, sha512Hash);
+        try (Response uploadResponse = client.newCall(request).execute()) {
+          String responseBody =
+              uploadResponse.body() == null ? "(none)" : uploadResponse.body().string();
+          if (!uploadResponse.isSuccessful()) {
+            String sanitizedResponseBody = responseBody.replace('\r', '_').replace('\n', '_');
+            logger.atSevere().log(
+                "Failed to upload unavailable domains to BSA: status code %d from server: %s",
+                uploadResponse.code(), sanitizedResponseBody);
+            response.setStatus(SC_INTERNAL_SERVER_ERROR);
+            response.setPayload(
+                String.format(
+                    "BSA upload failed with status code %d: %s",
+                    uploadResponse.code(), responseBody));
+            return false;
+          }
+          logger.atInfo().log(
+              "Received response with code %s from server: %s",
+              uploadResponse.code(), responseBody);
+        }
       }
       return true;
     } catch (IOException e) {
@@ -219,6 +227,27 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
       response.setPayload("Error while attempting to upload to BSA: " + e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * Creates an {@link OkHttpClient} restricted to IPv4 DNS results so uploads egress through the
+   * allowlisted static IPv4 NAT gateway rather than dual-stack IPv6 (b/597378630).
+   */
+  static OkHttpClient createHttpClient(Dns delegateDns) {
+    return new OkHttpClient.Builder().dns(ipv4OnlyDns(delegateDns)).build();
+  }
+
+  static Dns ipv4OnlyDns(Dns delegate) {
+    return hostname -> {
+      ImmutableList<InetAddress> ipv4Addresses =
+          delegate.lookup(hostname).stream()
+              .filter(Inet4Address.class::isInstance)
+              .collect(toImmutableList());
+      if (ipv4Addresses.isEmpty()) {
+        throw new UnknownHostException("No IPv4 addresses found for " + hostname);
+      }
+      return ipv4Addresses;
+    };
   }
 
   private static String createFilename(Instant runTime) {
@@ -296,8 +325,7 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
     return String.format("%s.%s", domainLabel, tld.getTldStr());
   }
 
-  private InputStream gzippedStream(ImmutableSortedSet<String> unavailableDomains)
-      throws IOException {
+  InputStream gzippedStream(ImmutableSortedSet<String> unavailableDomains) throws IOException {
     PipedInputStream inputStream = new PipedInputStream();
     PipedOutputStream outputStream = new PipedOutputStream(inputStream);
 

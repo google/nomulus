@@ -30,6 +30,7 @@ import static google.registry.util.DateTimeUtils.minusDays;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -42,10 +43,12 @@ import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.contrib.nio.testing.LocalStorageHelper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.flogger.FluentLogger;
 import com.google.common.hash.Hashing;
 import com.google.common.io.ByteStreams;
 import com.google.common.net.HostAndPort;
+import com.google.common.net.InetAddresses;
 import com.google.common.testing.TestLogHandler;
 import com.google.gson.Gson;
 import google.registry.bsa.api.BsaCredential;
@@ -73,14 +76,18 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
+import okhttp3.Dns;
+import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -301,10 +308,102 @@ public class UploadBsaUnavailableDomainsActionTest {
             "This is unexpected. Please investigate.");
   }
 
+  @Test
+  void ipv4OnlyDns_filtersOutIpv6Addresses() throws Exception {
+    InetAddress ipv6First = InetAddress.getByName("2001:db8::1");
+    InetAddress ipv4First = InetAddress.getByName("192.0.2.1");
+    InetAddress ipv6Second = InetAddress.getByName("2001:db8::2");
+    InetAddress ipv4Second = InetAddress.getByName("198.51.100.2");
+    Dns delegate = hostname -> ImmutableList.of(ipv6First, ipv4First, ipv6Second, ipv4Second);
+
+    assertThat(UploadBsaUnavailableDomainsAction.ipv4OnlyDns(delegate).lookup("example.com"))
+        .containsExactly(ipv4First, ipv4Second)
+        .inOrder();
+  }
+
+  @Test
+  void ipv4OnlyDns_ipv6OnlyHost_throwsUnknownHostException() throws Exception {
+    Dns delegate = hostname -> ImmutableList.of(InetAddress.getByName("2001:db8::1"));
+
+    UnknownHostException thrown =
+        assertThrows(
+            UnknownHostException.class,
+            () -> UploadBsaUnavailableDomainsAction.ipv4OnlyDns(delegate).lookup("example.com"));
+    assertThat(thrown).hasMessageThat().contains("example.com");
+  }
+
+  @Test
+  void createHttpClient_filtersIpv6() throws Exception {
+    InetAddress ipv6 = InetAddress.getByName("2001:db8::1");
+    InetAddress ipv4 = InetAddress.getByName("192.0.2.1");
+    OkHttpClient client =
+        UploadBsaUnavailableDomainsAction.createHttpClient(
+            hostname -> ImmutableList.of(ipv6, ipv4));
+
+    assertThat(client.dns().lookup("example.com")).containsExactly(ipv4);
+  }
+
+  @Test
+  void uploadToBsa_ipv6OnlyDns_failsNotifiesErrorsAndClosesGzipStream() throws Exception {
+    persistActiveDomain("foobar.tld");
+    AtomicReference<InputStream> capturedStream = new AtomicReference<>();
+    action =
+        new UploadBsaUnavailableDomainsAction(
+            clock, bsaCredential, gcsUtils, emailSender, BUCKET, API_URL, response) {
+          @Override
+          InputStream gzippedStream(ImmutableSortedSet<String> unavailableDomains)
+              throws IOException {
+            InputStream stream = super.gzippedStream(unavailableDomains);
+            capturedStream.set(stream);
+            return stream;
+          }
+        };
+    action.dns = hostname -> ImmutableList.of(InetAddresses.forString("2001:db8::1"));
+
+    action.run();
+
+    assertThat(response.getStatus()).isEqualTo(SC_INTERNAL_SERVER_ERROR);
+    assertThat(response.getPayload()).contains("No IPv4 addresses found for upload.test");
+    verify(emailSender, times(1))
+        .sendNotification("BSA daily upload completed with errors", "Please see logs for details.");
+    verify(emailSender, never()).sendNotification("BSA daily upload completed successfully", "");
+    assertThat(capturedStream.get()).isNotNull();
+    IOException readAfterFailure = assertThrows(IOException.class, capturedStream.get()::read);
+    assertThat(readAfterFailure).hasMessageThat().contains("Pipe closed");
+  }
+
+  @Test
+  void uploadToBsa_dualStackHostname_usesIpv4Address() throws Exception {
+    persistActiveDomain("foobar.tld");
+    var testServer = startTestServer("127.0.0.1");
+    AtomicReference<String> lookedUpHost = new AtomicReference<>();
+    action.apiUrl = String.format("http://bsa.test:%d/upload", testServer.getPort());
+    action.dns =
+        hostname -> {
+          lookedUpHost.set(hostname);
+          return ImmutableList.of(
+              InetAddresses.forString("2001:db8::1"), InetAddresses.forString("127.0.0.1"));
+        };
+    try {
+      action.run();
+    } finally {
+      testServer.stop();
+    }
+
+    assertThat(lookedUpHost.get()).isEqualTo("bsa.test");
+    verify(emailSender, times(1)).sendNotification("BSA daily upload completed successfully", "");
+    verify(emailSender, never())
+        .sendNotification("BSA daily upload completed with errors", "Please see logs for details.");
+  }
+
   private TestServer startTestServer() throws Exception {
+    return startTestServer(InetAddress.getLocalHost().getHostAddress());
+  }
+
+  private TestServer startTestServer(String host) throws Exception {
     TestServer testServer =
         new TestServer(
-            HostAndPort.fromParts(InetAddress.getLocalHost().getHostAddress(), 0),
+            HostAndPort.fromParts(host, 0),
             ImmutableMap.of(),
             ImmutableList.of(
                 Route.route("/upload", Servlet.class),
