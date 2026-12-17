@@ -213,6 +213,7 @@ public class RegistryConfigSettings {
   public static class EppServer {
     public int port;
     public int healthCheckPort;
+    public int metricsPort;
     public String sslPemFilename;
     public String sslPemBucket;
     public String kmsLocation;

@@ -27,6 +27,8 @@ spec:
           name: epp
         - containerPort: 30000
           name: health-check
+        - containerPort: 9090
+          name: metrics
         readinessProbe:
           tcpSocket:
             port: health-check
@@ -108,3 +110,16 @@ spec:
   - port: 700
     targetPort: epp
     name: epp
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: epp-server
+spec:
+  selector:
+    matchLabels:
+      traffic: epp-all
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
