@@ -41,7 +41,7 @@ import java.util.concurrent.Callable;
  * double-execute. Normally tasks solve this by being idempotent, but that's not possible for RDE,
  * which writes to a GCS filename with a deterministic name. So locks are used to guarantee
  * isolation. If we can't acquire the lock, it means the task is already running, so {@link
- * NoContentException} is thrown to cancel the task.
+ * ServiceUnavailableException} (HTTP 503) is thrown and Cloud Tasks retries the task later.
  *
  * <p>The specific date for which the deposit is generated depends on the current position of the
  * {@link Cursor}. If the cursor is set to tomorrow, we do nothing and return 204 No Content. If the

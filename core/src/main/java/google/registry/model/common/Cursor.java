@@ -75,9 +75,11 @@ public class Cursor extends UpdateAutoTimestampEntity {
      * the cursor might be a few days behind and is trying to catch up.
      *
      * <p>The way we solve this problem is by having {@code RdeUploadAction} check this cursor
-     * before performing an upload for a given TLD. If the cursor is less than two hours old, the
-     * action will fail with a status code above 300 and Cloud Tasks will keep retrying the action
-     * until it's ready.
+     * before performing an upload for a given TLD. If the cursor is less than the configured
+     * cooldown ({@code rdeUploadSftpCooldown}, two hours) old, {@code RdeUploadAction} throws
+     * {@code NoContentException} (HTTP 204) so Cloud Tasks does not retry the task, leaving the
+     * {@link #RDE_UPLOAD} cursor unchanged; the periodic {@code rdeUpload} Cloud Scheduler job
+     * (every four hours) picks the deposit up on a subsequent run.
      */
     RDE_UPLOAD_SFTP(true),
 
