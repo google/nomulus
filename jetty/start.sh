@@ -38,6 +38,14 @@ JVM_OPTS=(
     -XX:-UseBASE64Intrinsics
     -Dgoogle.registry.environment="${env}"
     -Djava.util.logging.config.file=/logging.properties
-    -jar /usr/local/jetty/start.jar
 )
-java $PROFILER_ARGS "${JVM_OPTS[@]}"
+if [[ "${TCP_SERVER_ENABLED}" == "true" ]]; then
+  # Bound the JDK HttpServer serving the cluster-internal EPP /metrics endpoint (seconds).
+  JVM_OPTS+=(
+      -Dsun.net.httpserver.maxReqTime=5
+      -Dsun.net.httpserver.maxRspTime=5
+      -Djdk.httpserver.maxConnections=16
+      -Dsun.net.httpserver.maxIdleConnections=4
+  )
+fi
+java $PROFILER_ARGS "${JVM_OPTS[@]}" -jar /usr/local/jetty/start.jar

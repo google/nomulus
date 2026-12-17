@@ -457,6 +457,8 @@ eppServer:
   port: 30002
   # Health check port used by GCP load balancer.
   healthCheckPort: 30000
+  # Cluster-internal Prometheus metrics port scraped by GKE Managed Service for Prometheus.
+  metricsPort: 9090
   # GCS bucket that stores the encrypted PEM file.
   sslPemBucket: your-gcs-bucket
   # Name of the encrypted PEM file.

@@ -1590,6 +1590,12 @@ public final class RegistryConfig {
     }
 
     @Provides
+    @Config("eppServerMetricsPort")
+    public static int provideEppServerMetricsPort(RegistryConfigSettings config) {
+      return config.eppServer.metricsPort;
+    }
+
+    @Provides
     @Config("eppServerSslPemBucket")
     public static String provideEppServerSslPemBucket(RegistryConfigSettings config) {
       return config.eppServer.sslPemBucket;
