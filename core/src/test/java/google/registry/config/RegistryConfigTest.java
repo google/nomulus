@@ -17,6 +17,7 @@ package google.registry.config;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.config.RegistryConfig.CONFIG_SETTINGS;
 import static google.registry.config.RegistryConfig.ConfigModule.provideDomainWatcherTlds;
+import static google.registry.config.RegistryConfig.ConfigModule.provideEppServerMetricsPort;
 import static google.registry.config.RegistryConfig.ConfigModule.provideRdeReportUrlPrefix;
 import static google.registry.config.RegistryConfig.ConfigModule.provideReservedTermsExportDisclaimer;
 
@@ -58,5 +59,10 @@ class RegistryConfigTest {
   void test_rdeReportUrlPrefix_usesStandardHttpsPort() {
     assertThat(provideRdeReportUrlPrefix(CONFIG_SETTINGS.get()))
         .isEqualTo("https://test-ry-api.icann.org/report/registry-escrow-report");
+  }
+
+  @Test
+  void test_eppServerMetricsPort_defaultPort() {
+    assertThat(provideEppServerMetricsPort(CONFIG_SETTINGS.get())).isEqualTo(9090);
   }
 }
