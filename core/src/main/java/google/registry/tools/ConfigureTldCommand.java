@@ -14,6 +14,7 @@
 package google.registry.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.model.tld.Tld.Builder.ROID_SUFFIX_PATTERN;
 import static google.registry.model.tld.Tlds.getTlds;
@@ -24,13 +25,16 @@ import com.beust.jcommander.Parameters;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.CharMatcher;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.flogger.FluentLogger;
+import google.registry.model.domain.token.AllocationToken;
 import google.registry.model.tld.Tld;
 import google.registry.model.tld.label.PremiumList;
 import google.registry.model.tld.label.PremiumListDao;
+import google.registry.persistence.VKey;
 import google.registry.tools.params.PathParameter;
 import google.registry.util.Clock;
 import google.registry.util.Idn;
@@ -47,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.joda.money.CurrencyUnit;
 import org.joda.money.Money;
 import org.yaml.snakeyaml.LoaderOptions;
@@ -153,6 +158,7 @@ public class ConfigureTldCommand extends MutatingCommand {
     checkPremiumList(newTld);
     checkDnsWriters(newTld);
     checkCurrency(newTld);
+    checkDefaultPromoTokens(oldTld, newTld);
     // bsaEnrollStartTime only exists in DB. Need to carry it over to the updated copy. See Tld.java
     // for more information.
     Optional<Instant> bsaEnrollTime =
@@ -246,6 +252,21 @@ public class ConfigureTldCommand extends MutatingCommand {
     SetView<String> invalidDnsWriters = Sets.difference(dnsWriters, validDnsWriterNames);
     checkArgument(
         invalidDnsWriters.isEmpty(), "Invalid DNS writer name(s) specified: %s", invalidDnsWriters);
+  }
+
+  private void checkDefaultPromoTokens(@Nullable Tld oldTld, Tld newTld) {
+    ImmutableList<VKey<AllocationToken>> tokensToValidate;
+    if (oldTld == null) {
+      tokensToValidate = newTld.getDefaultPromoTokens();
+    } else {
+      ImmutableSet<VKey<AllocationToken>> existingTokens =
+          ImmutableSet.copyOf(oldTld.getDefaultPromoTokens());
+      tokensToValidate =
+          newTld.getDefaultPromoTokens().stream()
+              .filter(token -> !existingTokens.contains(token))
+              .collect(toImmutableList());
+    }
+    Tld.validateDefaultPromoTokens(newTld.getTldStr(), tokensToValidate);
   }
 
   private void checkCurrency(Tld newTld) {
