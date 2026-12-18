@@ -102,6 +102,7 @@ public final class RegistryTool {
           .put("populate_activated_bsa_tlds", PopulateActivatedBsaTldsCommand.class)
           .put("rdap_query", RdapQueryCommand.class)
           .put("recreate_billing_recurrences", RecreateBillingRecurrencesCommand.class)
+          .put("refresh_dns", RefreshDnsCommand.class)
           .put("registrar_poc", RegistrarPocCommand.class)
           .put("renew_domain", RenewDomainCommand.class)
           .put("save_sql_credential", SaveSqlCredentialCommand.class)
