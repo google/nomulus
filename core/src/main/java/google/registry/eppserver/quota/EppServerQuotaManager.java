@@ -44,6 +44,16 @@ public class EppServerQuotaManager {
     this.customQuotas = builder.build();
   }
 
+  /** Returns {@code true} if the user's configured quota explicitly blocks all commands (0). */
+  public boolean isBlocked(String userId) {
+    return customQuotas.getOrDefault(userId, defaultQuota).tokenAmount == 0;
+  }
+
+  /** Returns {@code true} if the user has an explicit custom quota entry configured. */
+  public boolean hasCustomQuota(String userId) {
+    return customQuotas.containsKey(userId);
+  }
+
   /** Attempts to acquire a quota token from Redis. */
   public boolean acquireQuota(String userId) {
     QuotaGroup group = customQuotas.getOrDefault(userId, defaultQuota);
@@ -51,6 +61,11 @@ public class EppServerQuotaManager {
     // Unlimited quota check
     if (group.tokenAmount < 0) {
       return true;
+    }
+    // Reject explicitly blocked quotas locally to skip the Valkey round-trip and avoid fail-open,
+    // NoopQuotaManager, or stale positive buckets.
+    if (group.tokenAmount == 0) {
+      return false;
     }
 
     String redisId = getRedisId(group, userId);

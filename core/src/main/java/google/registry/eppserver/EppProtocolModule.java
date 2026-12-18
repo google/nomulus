@@ -14,8 +14,6 @@
 
 package google.registry.eppserver;
 
-import static google.registry.util.ResourceUtils.readResourceBytes;
-
 import com.google.common.collect.ImmutableList;
 import dagger.Module;
 import dagger.Provides;
@@ -35,11 +33,9 @@ import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import io.netty.handler.codec.LengthFieldPrepender;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.timeout.ReadTimeoutHandler;
-import jakarta.inject.Named;
 import jakarta.inject.Provider;
 import jakarta.inject.Qualifier;
 import jakarta.inject.Singleton;
-import java.io.IOException;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.util.Optional;
@@ -113,17 +109,6 @@ public final class EppProtocolModule {
   static ReadTimeoutHandler provideReadTimeoutHandler(
       @Config("eppServerReadTimeoutSeconds") int readTimeoutSeconds) {
     return new ReadTimeoutHandler(readTimeoutSeconds);
-  }
-
-  @Singleton
-  @Provides
-  @Named("hello")
-  static byte[] provideHelloBytes() {
-    try {
-      return readResourceBytes(EppProtocolModule.class, "hello.xml").read();
-    } catch (IOException e) {
-      throw new RuntimeException("Cannot read EPP <hello> message file.", e);
-    }
   }
 
   @Singleton
