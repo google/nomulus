@@ -102,6 +102,7 @@ nomulus.iws
 # Python Ignores
 
 *.pyc
+__pycache__/
 
 ######################################################################
 # Gradle Ignores

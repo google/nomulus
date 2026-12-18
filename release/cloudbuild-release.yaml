@@ -91,11 +91,15 @@ steps:
   - -c
   - |
     set -e
-    builder_digest=$(gcloud container images list-tags "gcr.io/${PROJECT_ID}/builder" \
-      --format='get(digest)' --filter="tags = ${TAG_NAME}")
-    ubuntu_digest=$(gcloud container images list-tags "gcr.io/${PROJECT_ID}/ubuntu2404" \
-      --format='get(digest)' --filter="tags = ${TAG_NAME}")
-    bash ./release/prepare_release_tree.sh pin-base-images "${PROJECT_ID}" \
+    if [[ ! "$$TAG_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+      echo "Invalid TAG_NAME: $$TAG_NAME" >&2
+      exit 1
+    fi
+    builder_digest=$(gcloud container images list-tags "gcr.io/$$PROJECT_ID/builder" \
+      --format='get(digest)' --filter="tags = $$TAG_NAME")
+    ubuntu_digest=$(gcloud container images list-tags "gcr.io/$$PROJECT_ID/ubuntu2404" \
+      --format='get(digest)' --filter="tags = $$TAG_NAME")
+    python3 ./release/prepare_release_tree.py pin-base-images "$$PROJECT_ID" \
       --ubuntu="@$ubuntu_digest" core proxy jetty
     sed -i s/builder:latest/builder@$builder_digest/g release/cloudbuild-proxy.yaml
     sed -i s/builder:latest/builder@$builder_digest/g release/cloudbuild-nomulus.yaml
@@ -104,9 +108,9 @@ steps:
     sed -i s/builder:latest/builder@$builder_digest/g release/cloudbuild-schema-deploy.yaml
     sed -i s/builder:latest/builder@$builder_digest/g release/cloudbuild-schema-verify.yaml
     sed -i s/builder:latest/builder@$builder_digest/g release/cloudbuild-restart-proxies.yaml
-    sed -i s/GCP_PROJECT/${PROJECT_ID}/ proxy/kubernetes/proxy-*.yaml
-    sed -i s/'$${TAG_NAME}'/${TAG_NAME}/g release/cloudbuild-sync-and-tag.yaml
-    sed -i s/'$${TAG_NAME}'/${TAG_NAME}/g release/cloudbuild-deploy-gke.yaml
+    sed -i "s/GCP_PROJECT/$$PROJECT_ID/" proxy/kubernetes/proxy-*.yaml
+    sed -i s/'$${TAG_NAME}'/"$$TAG_NAME"/g release/cloudbuild-sync-and-tag.yaml
+    sed -i s/'$${TAG_NAME}'/"$$TAG_NAME"/g release/cloudbuild-deploy-gke.yaml
     for environment in alpha crash qa sandbox production; do
       sed s/'$${_ENV}'/${environment}/g release/cloudbuild-deploy-gke.yaml \
         > release/cloudbuild-deploy-gke-${environment}.yaml
@@ -298,19 +302,19 @@ steps:
   - |
     set -e
     # Check for a nomulus release tag (e.g., "v1.2.3")
-    if [[ "$TAG_NAME" =~ ^nomulus-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
+    if [[ "$$TAG_NAME" =~ ^nomulus-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
       echo "Tag format matches a nomulus release. Triggering nomulus build..."
-      gcloud builds submit . --config=release/cloudbuild-nomulus.yaml --substitutions="TAG_NAME=$TAG_NAME"
+      gcloud builds submit . --config=release/cloudbuild-nomulus.yaml --substitutions="TAG_NAME=$$TAG_NAME"
       echo "Promoting and signing nomulus release artifacts..."
-      bash ./release/promote_artifacts.sh "nomulus" "$TAG_NAME" "$PROJECT_ID"
+      python3 ./release/promote_artifacts.py "nomulus" "$$TAG_NAME" "$$PROJECT_ID"
     # Check for a proxy release tag (e.g., "proxy-v1.2.3")
-    elif [[ "$TAG_NAME" =~ ^proxy-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
+    elif [[ "$$TAG_NAME" =~ ^proxy-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
       echo "Tag format matches a proxy release. Triggering proxy build..."
-      gcloud builds submit . --config=release/cloudbuild-proxy.yaml --substitutions="TAG_NAME=$TAG_NAME"
+      gcloud builds submit . --config=release/cloudbuild-proxy.yaml --substitutions="TAG_NAME=$$TAG_NAME"
       echo "Promoting and signing proxy release artifacts..."
-      bash ./release/promote_artifacts.sh "proxy" "$TAG_NAME" "$PROJECT_ID"
+      python3 ./release/promote_artifacts.py "proxy" "$$TAG_NAME" "$$PROJECT_ID"
     else
-      echo "Tag format '$TAG_NAME' does not match a known release type. Exiting."
+      echo "Tag format '$$TAG_NAME' does not match a known release type. Exiting."
       exit 1
     fi
 # Create a release in Cloud Deploy to trigger the deployment pipeline
@@ -361,11 +365,11 @@ steps:
     - -c
     - |
       set -e
-      if [[ "$TAG_NAME" =~ ^nomulus-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
+      if [[ "$$TAG_NAME" =~ ^nomulus-20[0-9]{2}[0-1][0-9][0-3][0-9]-RC[0-9]{2}$ ]]; then
         gcloud secrets versions access latest \
           --secret nomulus-tool-cloudbuild-credential > tool-credential.json
         gcloud auth activate-service-account --key-file=tool-credential.json
-        ./release/run_beam_smoketest.sh "$TAG_NAME" "$PROJECT_ID" "$_TEST_PROJECT"
+        python3 ./release/run_beam_smoketest.py "$$TAG_NAME" "$$PROJECT_ID" "$$_TEST_PROJECT"
       fi
 timeout: 5400s
 options:
