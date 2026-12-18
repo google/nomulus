@@ -300,11 +300,15 @@ def verify_flyway_index():
 
 
 def verify_release_scripts():
-  """Runs unit tests for release preparation shell scripts."""
-  result = subprocess.run(
-      ['bash', 'release/prepare_release_tree_test.sh'], check=False
-  )
-  return result.returncode != 0
+  """Runs unit tests for release shell scripts."""
+  failed = False
+  for script in (
+      'release/prepare_release_tree_test.sh',
+      'release/run_trigger_build_test.sh',
+  ):
+    result = subprocess.run(['bash', script], check=False)
+    failed |= result.returncode != 0
+  return failed
 
 
 def verify_agent_scripts():
