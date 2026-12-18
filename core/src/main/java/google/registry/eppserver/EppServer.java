@@ -22,6 +22,7 @@ import com.google.common.flogger.FluentLogger;
 import google.registry.eppserver.EppServerModule.EppServerComponent;
 import google.registry.eppserver.Protocol.FrontendProtocol;
 import google.registry.eppserver.handler.EppServiceHandler;
+import google.registry.eppserver.metric.PrometheusMetricsServer;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -37,6 +38,7 @@ import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.util.concurrent.Future;
 import jakarta.inject.Provider;
+import java.io.IOException;
 import java.util.HashMap;
 
 /** An integrated EPP server that listens for EPP traffic and processes it in-process. */
@@ -47,6 +49,7 @@ public class EppServer {
   private static final int MAX_SOCKET_BACKLOG = 128;
 
   private final ImmutableSet<FrontendProtocol> protocols;
+  private final PrometheusMetricsServer prometheusMetricsServer;
   private final HashMap<Integer, Channel> portToChannelMap = new HashMap<>();
   private final EventLoopGroup eventGroup = new NioEventLoopGroup();
   private final EventExecutorGroup businessGroup =
@@ -54,6 +57,7 @@ public class EppServer {
 
   public EppServer(EppServerComponent eppServerComponent) {
     this.protocols = ImmutableSet.copyOf(eppServerComponent.protocols());
+    this.prometheusMetricsServer = eppServerComponent.prometheusMetricsServer();
   }
 
   private class ServerChannelInitializer extends ChannelInitializer<NioSocketChannel> {
@@ -113,10 +117,18 @@ public class EppServer {
                 "Cannot listen on port %d for %s protocol.", port, protocol.name());
           }
         });
+
+    try {
+      prometheusMetricsServer.start();
+    } catch (IOException e) {
+      logger.atSevere().withCause(e).log(
+          "Failed to start EPP Prometheus metrics server; continuing without Prometheus metrics.");
+    }
   }
 
   public void stop() {
     logger.atInfo().log("Shutting down EPP server...");
+    prometheusMetricsServer.stop();
     portToChannelMap
         .values()
         .forEach(

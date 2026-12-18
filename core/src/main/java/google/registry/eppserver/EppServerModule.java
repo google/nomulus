@@ -35,6 +35,7 @@ import google.registry.config.RegistryConfig.ConfigModule;
 import google.registry.eppserver.EppProtocolModule.EppProtocol;
 import google.registry.eppserver.HealthCheckProtocolModule.HealthCheckProtocol;
 import google.registry.eppserver.Protocol.FrontendProtocol;
+import google.registry.eppserver.metric.PrometheusMetricsServer;
 import google.registry.keyring.KeyringModule;
 import google.registry.keyring.api.KeyModule;
 import google.registry.networking.module.CertificateSupplierModule;
@@ -255,5 +256,7 @@ public class EppServerModule {
     MetricReporter metricReporter();
 
     Optional<UnifiedJedis> jedis();
+
+    PrometheusMetricsServer prometheusMetricsServer();
   }
 }

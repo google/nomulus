@@ -36,10 +36,12 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import google.registry.eppserver.metric.EppPrometheusMetrics;
 import google.registry.eppserver.metric.FrontendMetrics;
 import google.registry.eppserver.quota.EppServerQuotaManager;
 import google.registry.eppserver.quota.LocalConnectionLimiter;
 import google.registry.request.RequestHandler;
+import google.registry.testing.FakeClock;
 import google.registry.util.FakeHttpServletRequest;
 import google.registry.util.FakeHttpServletResponse;
 import google.registry.util.ProxyHttpHeaders;
@@ -60,6 +62,8 @@ import io.netty.util.concurrent.ScheduledFuture;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -89,6 +93,8 @@ class EppServiceHandlerTest {
   @Mock private Attribute<String> certHashAttr;
   @Mock private X509Certificate certificate;
 
+  private EppPrometheusMetrics prometheusMetrics;
+  private FakeClock clock;
   private EppServiceHandler handler;
   private DefaultPromise<X509Certificate> certPromise;
   private DefaultAttributeMap attributeMap;
@@ -96,10 +102,14 @@ class EppServiceHandlerTest {
   @BeforeEach
   void setUp() {
     attributeMap = new DefaultAttributeMap();
+    prometheusMetrics = new EppPrometheusMetrics();
+    clock = new FakeClock(Instant.parse("2026-04-01T12:00:00.000Z"));
     handler =
         new EppServiceHandler(
-            new byte[] {'h', 'e', 'l', 'l', 'o'},
+            "<epp><hello/></epp>".getBytes(UTF_8),
             metrics,
+            prometheusMetrics,
+            clock,
             localConnectionLimiter,
             commandQuotaManager,
             idTokenSupplier,
@@ -611,5 +621,137 @@ class EppServiceHandlerTest {
       assertThat(capturedRequest.getHeader(ProxyHttpHeaders.CERTIFICATE_HOSTNAMES))
           .isEqualTo(expectedHeader);
     }
+  }
+
+  @Test
+  void testPrometheusMetrics_recordsHelloAndEppResultStatuses() throws Exception {
+    when(idTokenSupplier.get()).thenReturn("fake_id_token");
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(12));
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.getWriter().write("<epp><greeting/></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+
+    setUpSuccessfulHandshake();
+
+    // EPP 1000 success -> code="200"
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(25));
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.getWriter().write("<epp><response><result code=\"1000\"/></response></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><check/></command></epp>".getBytes(UTF_8)));
+
+    // EPP 2303 client error -> code="400"
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(30));
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.getWriter().write("<epp><response><result code=\"2303\"/></response></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><info/></command></epp>".getBytes(UTF_8)));
+
+    // EPP 2400 server error -> code="500"
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(40));
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.getWriter().write("<epp><response><result code=\"2400\"/></response></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><create/></command></epp>".getBytes(UTF_8)));
+
+    // Non-200 HTTP status -> preserved directly
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(5));
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.setStatus(400);
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><update/></command></epp>".getBytes(UTF_8)));
+
+    String rendered = prometheusMetrics.renderMetrics();
+    assertThat(rendered).contains("http_requests_total{method=\"hello\",code=\"200\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"hello\",code=\"200\"} 0.012000\n");
+    assertThat(rendered).contains("http_requests_total{method=\"check\",code=\"200\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"check\",code=\"200\"} 0.025000\n");
+    assertThat(rendered).contains("http_requests_total{method=\"info\",code=\"400\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"info\",code=\"400\"} 0.030000\n");
+    assertThat(rendered).contains("http_requests_total{method=\"create\",code=\"500\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"create\",code=\"500\"} 0.040000\n");
+    assertThat(rendered).contains("http_requests_total{method=\"update\",code=\"400\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"update\",code=\"400\"} 0.005000\n");
+  }
+
+  @Test
+  void testPrometheusMetrics_recordsQuotaRejectionsAndUnhandledExceptions() throws Exception {
+    when(idTokenSupplier.get()).thenReturn("fake_id_token");
+    setUpSuccessfulHandshake();
+
+    // Command quota rejection -> 429
+    when(commandQuotaManager.acquireQuota(any(String.class))).thenReturn(false);
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><check/></command></epp>".getBytes(UTF_8)));
+
+    // Registrar connection quota rejection -> 429
+    when(commandQuotaManager.acquireQuota(any(String.class))).thenReturn(true);
+    when(localConnectionLimiter.acquireRegistrar("RegistrarA")).thenReturn(false);
+    doAnswer(
+            invocation -> {
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.setHeader(ProxyHttpHeaders.LOGGED_IN_REGISTRAR, "RegistrarA");
+              rsp.getWriter().write("<epp><response><result code=\"1000\"/></response></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx,
+        Unpooled.wrappedBuffer(
+            "<epp><command><login><clID>RegistrarA</clID></login></command></epp>"
+                .getBytes(UTF_8)));
+
+    // Unhandled exception -> 500
+    doAnswer(
+            invocation -> {
+              clock.advanceBy(Duration.ofMillis(15));
+              throw new RuntimeException("boom");
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+    handler.channelRead0(
+        ctx, Unpooled.wrappedBuffer("<epp><command><delete/></command></epp>".getBytes(UTF_8)));
+
+    String rendered = prometheusMetrics.renderMetrics();
+    assertThat(rendered).contains("http_requests_total{method=\"check\",code=\"429\"} 1\n");
+    assertThat(rendered).contains("http_requests_total{method=\"login\",code=\"429\"} 1\n");
+    assertThat(rendered).contains("http_requests_total{method=\"delete\",code=\"500\"} 1\n");
+    assertThat(rendered)
+        .contains("http_request_duration_seconds_sum{method=\"delete\",code=\"500\"} 0.015000\n");
   }
 }
