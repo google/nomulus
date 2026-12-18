@@ -68,8 +68,14 @@ public class FeatureFlag extends ImmutableObject implements Buildable {
     /** Feature flag name used for testing only. */
     TEST_FEATURE(FeatureStatus.INACTIVE),
 
-    /** True if Fee Extension 1.0 (RFC 8748) is enabled in production. */
-    // TODO(b/159033801) Delete this flag after 1.0 is hardened in prod.
+    /**
+     * True if Fee Extension 1.0 (RFC 8748) is enabled in production.
+     *
+     * @deprecated Fee Extension 1.0 (RFC 8748) is now always enabled in all environments and this
+     *     flag is no longer read.
+     */
+    // TODO(b/591120684): Remove after deleting this flag's rows from all environments.
+    @Deprecated
     FEE_EXTENSION_1_DOT_0_IN_PROD(FeatureStatus.INACTIVE),
 
     /** If we're not requiring the presence of contact data on domain EPP commands. */

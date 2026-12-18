@@ -15,21 +15,16 @@
 package google.registry.flows.domain;
 
 import static com.google.common.truth.Truth.assertThat;
-import static google.registry.model.common.FeatureFlag.FeatureName.FEE_EXTENSION_1_DOT_0_IN_PROD;
-import static google.registry.tools.RegistryToolEnvironment.PRODUCTION;
-import static google.registry.util.DateTimeUtils.START_INSTANT;
 
 import google.registry.model.eppcommon.ProtocolDefinition;
-import google.registry.tools.CommandTestCase;
-import google.registry.tools.ConfigureFeatureFlagCommand;
+import google.registry.model.eppcommon.ProtocolDefinition.ServiceExtension;
 import google.registry.util.RegistryEnvironment;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Class for testing the XML extension definitions loaded in the prod environment. */
-public class ProductionSimulatingFeeExtensionsTest
-    extends CommandTestCase<ConfigureFeatureFlagCommand> {
+/** Class for testing the XML extension definitions loaded across all environments. */
+public class ProductionSimulatingFeeExtensionsTest {
 
   private RegistryEnvironment previousEnvironment;
 
@@ -41,17 +36,14 @@ public class ProductionSimulatingFeeExtensionsTest
   @AfterEach
   void afterEach() {
     previousEnvironment.setup();
-    ProtocolDefinition.reloadServiceExtensionUris();
   }
 
   @Test
-  void testNonProdEnvironments() {
+  void testAllEnvironments() {
     for (RegistryEnvironment env : RegistryEnvironment.values()) {
-      if (env.equals(RegistryEnvironment.PRODUCTION)) {
-        continue;
-      }
       env.setup();
-      ProtocolDefinition.reloadServiceExtensionUris();
+      assertThat(ServiceExtension.FEE_1_00.isVisible()).isTrue();
+      assertThat(ServiceExtension.METADATA_1_0.isVisible()).isFalse();
       assertThat(ProtocolDefinition.getVisibleServiceExtensionUris())
           .containsExactly(
               "urn:ietf:params:xml:ns:launch-1.0",
@@ -62,63 +54,5 @@ public class ProductionSimulatingFeeExtensionsTest
               "urn:ietf:params:xml:ns:fee-0.12",
               "urn:ietf:params:xml:ns:epp:fee-1.0");
     }
-  }
-
-  @Test
-  void testProdEnvironment_feeExtensionFeatureNotSet() {
-    RegistryEnvironment.PRODUCTION.setup();
-    ProtocolDefinition.reloadServiceExtensionUris();
-    // prod shouldn't have the fee extension version 1.0
-    assertThat(ProtocolDefinition.getVisibleServiceExtensionUris())
-        .containsExactly(
-            "urn:ietf:params:xml:ns:launch-1.0",
-            "urn:ietf:params:xml:ns:rgp-1.0",
-            "urn:ietf:params:xml:ns:secDNS-1.1",
-            "urn:ietf:params:xml:ns:fee-0.6",
-            "urn:ietf:params:xml:ns:fee-0.11",
-            "urn:ietf:params:xml:ns:fee-0.12");
-  }
-
-  @Test
-  void testProdEnvironment_feeExtensionFeatureActiveInTheFuture() throws Exception {
-    runCommandInEnvironment(
-        PRODUCTION,
-        FEE_EXTENSION_1_DOT_0_IN_PROD.name(),
-        "--force",
-        "--status_map",
-        String.format("%s=INACTIVE,%s=ACTIVE", START_INSTANT, fakeClock.now().plusMillis(1)));
-    RegistryEnvironment.PRODUCTION.setup();
-    ProtocolDefinition.reloadServiceExtensionUris();
-    // prod shouldn't have the fee extension version 1.0
-    assertThat(ProtocolDefinition.getVisibleServiceExtensionUris())
-        .containsExactly(
-            "urn:ietf:params:xml:ns:launch-1.0",
-            "urn:ietf:params:xml:ns:rgp-1.0",
-            "urn:ietf:params:xml:ns:secDNS-1.1",
-            "urn:ietf:params:xml:ns:fee-0.6",
-            "urn:ietf:params:xml:ns:fee-0.11",
-            "urn:ietf:params:xml:ns:fee-0.12");
-  }
-
-  @Test
-  void testProdEnvironment_feeExtensionFeatureActiveInThePast() throws Exception {
-    runCommandInEnvironment(
-        PRODUCTION,
-        FEE_EXTENSION_1_DOT_0_IN_PROD.name(),
-        "--force",
-        "--status_map",
-        String.format("%s=INACTIVE,%s=ACTIVE", START_INSTANT, fakeClock.now().minusMillis(1)));
-    RegistryEnvironment.PRODUCTION.setup();
-    ProtocolDefinition.reloadServiceExtensionUris();
-    // prod should have the fee extension version 1.0
-    assertThat(ProtocolDefinition.getVisibleServiceExtensionUris())
-        .containsExactly(
-            "urn:ietf:params:xml:ns:launch-1.0",
-            "urn:ietf:params:xml:ns:rgp-1.0",
-            "urn:ietf:params:xml:ns:secDNS-1.1",
-            "urn:ietf:params:xml:ns:fee-0.6",
-            "urn:ietf:params:xml:ns:fee-0.11",
-            "urn:ietf:params:xml:ns:fee-0.12",
-            "urn:ietf:params:xml:ns:epp:fee-1.0");
   }
 }
