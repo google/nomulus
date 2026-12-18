@@ -48,6 +48,9 @@ dependencies {
 
 test {
   useJUnitPlatform()
+  // Match production JDK_JAVA_OPTIONS: disable server-side TLS session tickets so cached mTLS
+  // SslContexts always perform full handshakes and preserve client intermediate cert chains.
+  systemProperty 'jdk.tls.server.enableSessionTicketExtension', 'false'
 }
 
 // Make testing artifacts available to be depended up on by other projects.
