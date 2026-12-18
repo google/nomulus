@@ -34,4 +34,20 @@ public class StringListParameter extends ParameterConverterValidator<List<String
     }
     return Splitter.on(',').trimResults().omitEmptyStrings().splitToList(value);
   }
+
+  /**
+   * Strict variant that returns an empty list only when the raw argument is empty ({@code ""});
+   * whitespace-only values, comma-only values, and empty comma-separated elements are preserved as
+   * {@code ""} so downstream validation rejects them instead of silently clearing or dropping them.
+   */
+  public static final class Strict extends ParameterConverterValidator<List<String>> {
+
+    @Override
+    public List<String> convert(String value) {
+      if (Strings.isNullOrEmpty(value)) {
+        return ImmutableList.of();
+      }
+      return Splitter.on(',').trimResults().splitToList(value);
+    }
+  }
 }

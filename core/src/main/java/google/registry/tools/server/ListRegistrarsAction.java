@@ -14,14 +14,17 @@
 
 package google.registry.tools.server;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.request.Action.Method.GET;
 import static google.registry.request.Action.Method.POST;
 
 import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Streams;
 import google.registry.model.registrar.Registrar;
 import google.registry.request.Action;
+import google.registry.request.Parameter;
 import google.registry.request.auth.Auth;
 import jakarta.inject.Inject;
 
@@ -34,6 +37,11 @@ import jakarta.inject.Inject;
 public final class ListRegistrarsAction extends ListObjectsAction<Registrar> {
 
   public static final String PATH = "/_dr/admin/list/registrars";
+  public static final String FINGERPRINT_ONLY_PARAM = "fingerprintOnly";
+
+  @Inject
+  @Parameter(FINGERPRINT_ONLY_PARAM)
+  boolean fingerprintOnly;
 
   @Inject ListRegistrarsAction() {}
 
@@ -44,7 +52,15 @@ public final class ListRegistrarsAction extends ListObjectsAction<Registrar> {
 
   @Override
   public ImmutableSet<Registrar> loadObjects() {
-    return ImmutableSet.copyOf(Registrar.loadAll());
+    return Streams.stream(Registrar.loadAll())
+        .filter(registrar -> !fingerprintOnly || isFingerprintOnly(registrar))
+        .collect(toImmutableSet());
+  }
+
+  private static boolean isFingerprintOnly(Registrar registrar) {
+    return (registrar.getClientCertificateHash().isPresent()
+            || registrar.getFailoverClientCertificateHash().isPresent())
+        && registrar.getAllowedEppClientCertificateHostnames().isEmpty();
   }
 
   @Override
