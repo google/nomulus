@@ -27,7 +27,12 @@ import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.LogsSubject.assertAboutLogs;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.minusDays;
+import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
+import static jakarta.servlet.http.HttpServletResponse.SC_MOVED_TEMPORARILY;
+import static jakarta.servlet.http.HttpServletResponse.SC_OK;
+import static jakarta.servlet.http.HttpServletResponse.SC_TEMPORARY_REDIRECT;
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -38,6 +43,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.contrib.nio.testing.LocalStorageHelper;
@@ -52,6 +58,7 @@ import com.google.common.net.InetAddresses;
 import com.google.common.testing.TestLogHandler;
 import com.google.gson.Gson;
 import google.registry.bsa.api.BsaCredential;
+import google.registry.bsa.api.BsaException;
 import google.registry.bsa.persistence.BsaTld;
 import google.registry.gcs.GcsUtils;
 import google.registry.model.tld.Tld;
@@ -61,7 +68,6 @@ import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
 import google.registry.persistence.transaction.JpaTransactionManager;
 import google.registry.persistence.transaction.TransactionManager.ThrowingRunnable;
-import google.registry.request.UrlConnectionService;
 import google.registry.server.Route;
 import google.registry.server.TestServer;
 import google.registry.testing.FakeClock;
@@ -72,26 +78,39 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.Part;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.URL;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
+import okhttp3.ConnectionSpec;
 import okhttp3.Dns;
 import okhttp3.OkHttpClient;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -113,8 +132,6 @@ public class UploadBsaUnavailableDomainsActionTest {
 
   private UploadBsaUnavailableDomainsAction action;
 
-  @Mock UrlConnectionService connectionService;
-
   @Mock BsaCredential bsaCredential;
 
   @Mock BsaEmailSender emailSender;
@@ -123,8 +140,15 @@ public class UploadBsaUnavailableDomainsActionTest {
 
   private final FakeResponse response = new FakeResponse();
 
+  private final AtomicReference<Path> capturedTempFile = new AtomicReference<>();
+
+  private final AtomicReference<OkHttpClient> capturedClient = new AtomicReference<>();
+
   @BeforeEach
   void beforeEach() {
+    resetServlets();
+    capturedTempFile.set(null);
+    capturedClient.set(null);
     ReservedList reservedList =
         persistReservedList(
             "tld-reserved_list",
@@ -132,7 +156,7 @@ public class UploadBsaUnavailableDomainsActionTest {
             "flagrant,NAME_COLLISION",
             "jimmy,RESERVED_FOR_SPECIFIC_USE");
     createTld("tld");
-    tm().transact(() -> tm().put(new BsaTld("tld", clock.now())));
+    tm().transact(() -> tm().put(new BsaTld("tld", START_TIME)));
     persistResource(
         Tld.get("tld")
             .asBuilder()
@@ -142,17 +166,49 @@ public class UploadBsaUnavailableDomainsActionTest {
             .build());
     action =
         new UploadBsaUnavailableDomainsAction(
-            clock, bsaCredential, gcsUtils, emailSender, BUCKET, API_URL, response);
+            clock, bsaCredential, gcsUtils, emailSender, BUCKET, API_URL, response) {
+          @Override
+          Path createTempGzipFile() throws IOException {
+            Path tempFile = super.createTempGzipFile();
+            capturedTempFile.set(tempFile);
+            return tempFile;
+          }
+
+          @Override
+          OkHttpClient createHttpClient() {
+            OkHttpClient client = super.createHttpClient();
+            capturedClient.set(client);
+            return client;
+          }
+        };
+  }
+
+  @AfterEach
+  void afterEach() throws IOException {
+    resetServlets();
+    if (capturedTempFile.get() != null) {
+      Files.deleteIfExists(capturedTempFile.get());
+    }
+    if (capturedClient.get() != null) {
+      capturedClient.get().dispatcher().executorService().shutdown();
+      capturedClient.get().connectionPool().evictAll();
+    }
+  }
+
+  private static void resetServlets() {
+    Servlet.reset();
+    SlowServlet.reset();
+    RedirectServlet.reset();
   }
 
   @Test
   void calculatesEntriesCorrectly() throws Exception {
     persistActiveDomain("foobar.tld");
     persistActiveDomain("ace.tld");
-    persistDeletedDomain("not-blocked.tld", minusDays(clock.now(), 1));
+    persistDeletedDomain("not-blocked.tld", minusDays(START_TIME, 1));
     action.run();
     BlobId existingFile =
-        BlobId.of(BUCKET, String.format("unavailable_domains_%s.txt", clock.now()));
+        BlobId.of(BUCKET, String.format("unavailable_domains_%s.txt", START_TIME));
     String blockList = new String(gcsUtils.readBytesFrom(existingFile), UTF_8);
     assertThat(blockList).isEqualTo("ace.tld\nflagrant.tld\nfoobar.tld\njimmy.tld\ntine.tld\n");
     assertThat(blockList).doesNotContain("not-blocked.tld");
@@ -172,45 +228,94 @@ public class UploadBsaUnavailableDomainsActionTest {
       persistActiveDomain("foobar.tld");
       persistActiveDomain("ace.tld");
       persistDeletedDomain("not-blocked.tld", minusDays(START_TIME, 1));
+      when(bsaCredential.getAuthToken()).thenReturn("test-auth-token");
 
-      var testServer = startTestServer();
-      action.apiUrl = testServer.getUrl("/upload").toURI().toString();
-      try {
+      action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
+
+      try (RunningTestServer testServer = startTestServer()) {
+        action.apiUrl = testServer.getUrl("/upload").toURI().toString();
         action.run();
-      } finally {
-        testServer.stop();
       }
-      String dataSent = "ace.tld\nflagrant.tld\nfoobar.tld\njimmy.tld\ntine.tld\n";
-      String checkSum = Hashing.sha512().hashString(dataSent, UTF_8).toString();
+
+      String expectedData = "ace.tld\nflagrant.tld\nfoobar.tld\njimmy.tld\ntine.tld\n";
+      byte[] rawGzipBytes = Servlet.lastRawGzipBytes.get();
+      assertThat(rawGzipBytes).isNotNull();
+      String compressedSha512 = Hashing.sha512().hashBytes(rawGzipBytes).toString();
+      String uncompressedSha512 = Hashing.sha512().hashString(expectedData, US_ASCII).toString();
+      assertThat(Servlet.lastZoneChecksum.get()).isEqualTo(compressedSha512);
+      assertThat(compressedSha512).isNotEqualTo(uncompressedSha512);
+      assertThat(Servlet.lastAuthHeader.get()).isEqualTo("Bearer test-auth-token");
+      String expectedGzipFilename = String.format("unavailable_domains_%s.txt.gz", START_TIME);
+      assertThat(Servlet.lastSubmittedFileName.get()).isEqualTo(expectedGzipFilename);
+      assertThat(Servlet.lastGunzippedContent.get()).isEqualTo(expectedData);
+      assertAboutLogs()
+          .that(logHandler)
+          .hasLogAtLevelWithMessage(
+              Level.INFO,
+              String.format(
+                  "Uploading unavailable domains list %s to %s with hash %s",
+                  expectedGzipFilename, action.apiUrl, compressedSha512));
       String expectedResponse =
           "Received response with code 200 from server: "
-              + String.format("Checksum: [%s]\n%s\n", checkSum, dataSent);
+              + String.format("Checksum: [%s]\n%s\n", compressedSha512, expectedData)
+                  .replace('\n', '_');
       assertAboutLogs().that(logHandler).hasLogAtLevelWithMessage(Level.INFO, expectedResponse);
       verify(emailSender, times(1)).sendNotification("BSA daily upload completed successfully", "");
+      assertTempFileDeleted();
+      assertClientShutDown();
     } finally {
       loggerToIntercept.removeHandler(logHandler);
     }
   }
 
   @Test
-  void uploadToBsa_non2xxResponse_failsAndNotifiesErrors() throws Exception {
+  void uploadToBsa_largeDomainListExceedingBuffer_matchesGzipChecksum() throws Exception {
+    ImmutableSortedSet.Builder<String> domainsBuilder = ImmutableSortedSet.naturalOrder();
+    StringBuilder expectedContent = new StringBuilder();
+    for (int i = 0; i < 1000; i++) {
+      String domain =
+          String.format("%04d-%s.tld", i, Hashing.sha256().hashInt(i).toString().substring(0, 27));
+      domainsBuilder.add(domain);
+      expectedContent.append(domain).append('\n');
+    }
+    ImmutableSortedSet<String> domains = domainsBuilder.build();
+    when(bsaCredential.getAuthToken()).thenReturn("test-auth-token");
+    action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
+
+    boolean success;
+    try (RunningTestServer testServer = startTestServer()) {
+      action.apiUrl = testServer.getUrl("/upload").toURI().toString();
+      success = action.uploadToBsa(domains, START_TIME);
+    }
+
+    assertThat(success).isTrue();
+    byte[] rawGzipBytes = Servlet.lastRawGzipBytes.get();
+    assertThat(rawGzipBytes).isNotNull();
+    assertThat(rawGzipBytes.length)
+        .isGreaterThan(UploadBsaUnavailableDomainsAction.GZIP_BUFFER_SIZE);
+    assertThat(Servlet.lastZoneChecksum.get())
+        .isEqualTo(Hashing.sha512().hashBytes(rawGzipBytes).toString());
+    assertThat(Servlet.lastGunzippedContent.get()).isEqualTo(expectedContent.toString());
+    assertTempFileDeleted();
+    assertClientShutDown();
+  }
+
+  @Test
+  void uploadToBsa_non2xxResponse_failsNotifiesErrorsAndDeletesTempFile() throws Exception {
     TestLogHandler logHandler = new TestLogHandler();
     Logger loggerToIntercept =
         Logger.getLogger(UploadBsaUnavailableDomainsAction.class.getCanonicalName());
     loggerToIntercept.addHandler(logHandler);
     try {
       persistActiveDomain("foobar.tld");
+      action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
 
-      var testServer = startTestServer();
-      action.apiUrl = testServer.getUrl("/upload-error").toURI().toString();
-      try {
+      try (RunningTestServer testServer = startTestServer()) {
+        action.apiUrl = testServer.getUrl("/upload-error").toURI().toString();
         action.run();
-      } finally {
-        testServer.stop();
       }
 
-      assertThat(response.getStatus()).isEqualTo(SC_INTERNAL_SERVER_ERROR);
-      assertThat(response.getPayload()).contains("500");
+      assertUploadFailedAndCleanedUp("500");
       assertThat(response.getPayload()).contains("upstream failure");
       assertAboutLogs()
           .that(logHandler)
@@ -218,10 +323,6 @@ public class UploadBsaUnavailableDomainsActionTest {
               Level.SEVERE,
               "Failed to upload unavailable domains to BSA: status code 500 from server: upstream"
                   + " failure");
-      verify(emailSender, times(1))
-          .sendNotification(
-              "BSA daily upload completed with errors", "Please see logs for details.");
-      verify(emailSender, never()).sendNotification("BSA daily upload completed successfully", "");
     } finally {
       loggerToIntercept.removeHandler(logHandler);
     }
@@ -235,13 +336,11 @@ public class UploadBsaUnavailableDomainsActionTest {
     loggerToIntercept.addHandler(logHandler);
     try {
       persistActiveDomain("foobar.tld");
+      action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
 
-      var testServer = startTestServer();
-      action.apiUrl = testServer.getUrl("/upload-error-multiline").toURI().toString();
-      try {
+      try (RunningTestServer testServer = startTestServer()) {
+        action.apiUrl = testServer.getUrl("/upload-error-multiline").toURI().toString();
         action.run();
-      } finally {
-        testServer.stop();
       }
 
       assertThat(response.getStatus()).isEqualTo(SC_INTERNAL_SERVER_ERROR);
@@ -333,95 +432,233 @@ public class UploadBsaUnavailableDomainsActionTest {
   }
 
   @Test
-  void createHttpClient_filtersIpv6() throws Exception {
+  void createHttpClient_configuresHardenedDefaults() throws Exception {
     InetAddress ipv6 = InetAddress.getByName("2001:db8::1");
     InetAddress ipv4 = InetAddress.getByName("192.0.2.1");
-    OkHttpClient client =
-        UploadBsaUnavailableDomainsAction.createHttpClient(
-            hostname -> ImmutableList.of(ipv6, ipv4));
-
-    assertThat(client.dns().lookup("example.com")).containsExactly(ipv4);
+    action.dns = hostname -> ImmutableList.of(ipv6, ipv4);
+    OkHttpClient client = action.createHttpClient();
+    try {
+      assertThat(client.dns().lookup("example.com")).containsExactly(ipv4);
+      assertThat(client.connectionSpecs()).containsExactly(ConnectionSpec.MODERN_TLS);
+      assertThat(client.followRedirects()).isFalse();
+      assertThat(client.followSslRedirects()).isFalse();
+      assertThat(client.connectTimeoutMillis()).isEqualTo(Duration.ofSeconds(15).toMillis());
+      assertThat(client.readTimeoutMillis()).isEqualTo(Duration.ofSeconds(60).toMillis());
+      assertThat(client.writeTimeoutMillis()).isEqualTo(Duration.ofSeconds(60).toMillis());
+      assertThat(client.callTimeoutMillis()).isEqualTo(Duration.ofMinutes(2).toMillis());
+    } finally {
+      client.dispatcher().executorService().shutdown();
+      client.connectionPool().evictAll();
+    }
   }
 
   @Test
-  void uploadToBsa_ipv6OnlyDns_failsNotifiesErrorsAndClosesGzipStream() throws Exception {
+  void uploadToBsa_ipv6OnlyDns_failsNotifiesErrorsAndDeletesTempFile() {
     persistActiveDomain("foobar.tld");
-    AtomicReference<InputStream> capturedStream = new AtomicReference<>();
-    action =
-        new UploadBsaUnavailableDomainsAction(
-            clock, bsaCredential, gcsUtils, emailSender, BUCKET, API_URL, response) {
-          @Override
-          InputStream gzippedStream(ImmutableSortedSet<String> unavailableDomains)
-              throws IOException {
-            InputStream stream = super.gzippedStream(unavailableDomains);
-            capturedStream.set(stream);
-            return stream;
-          }
-        };
     action.dns = hostname -> ImmutableList.of(InetAddresses.forString("2001:db8::1"));
 
     action.run();
 
-    assertThat(response.getStatus()).isEqualTo(SC_INTERNAL_SERVER_ERROR);
-    assertThat(response.getPayload()).contains("No IPv4 addresses found for upload.test");
-    verify(emailSender, times(1))
-        .sendNotification("BSA daily upload completed with errors", "Please see logs for details.");
-    verify(emailSender, never()).sendNotification("BSA daily upload completed successfully", "");
-    assertThat(capturedStream.get()).isNotNull();
-    IOException readAfterFailure = assertThrows(IOException.class, capturedStream.get()::read);
-    assertThat(readAfterFailure).hasMessageThat().contains("Pipe closed");
+    assertUploadFailedAndCleanedUp("No IPv4 addresses found for upload.test");
+  }
+
+  @Test
+  void uploadToBsa_cleartextUrlRejectedByDefault_failsAndDeletesTempFile() throws Exception {
+    persistActiveDomain("foobar.tld");
+
+    try (RunningTestServer testServer = startTestServer()) {
+      action.apiUrl = testServer.getUrl("/upload").toURI().toString();
+      action.run();
+    }
+
+    assertThat(Servlet.requestCount.get()).isEqualTo(0);
+    assertUploadFailedAndCleanedUp("CLEARTEXT");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {SC_MOVED_TEMPORARILY, SC_TEMPORARY_REDIRECT})
+  void uploadToBsa_redirectNotFollowed_failsAndDeletesTempFile(int redirectStatus)
+      throws Exception {
+    persistActiveDomain("foobar.tld");
+    RedirectServlet.redirectStatus = redirectStatus;
+    action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
+
+    try (RunningTestServer testServer = startTestServer()) {
+      action.apiUrl = testServer.getUrl("/upload-redirect").toURI().toString();
+      action.run();
+    }
+
+    assertThat(Servlet.requestCount.get()).isEqualTo(0);
+    assertUploadFailedAndCleanedUp(
+        String.format("BSA upload failed with status code %d", redirectStatus));
+  }
+
+  @Test
+  void uploadToBsa_callTimeout_failsAndDeletesTempFile() throws Exception {
+    persistActiveDomain("foobar.tld");
+    action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
+    action.callTimeout = Duration.ofSeconds(1);
+
+    try (RunningTestServer testServer = startTestServer()) {
+      try {
+        action.apiUrl = testServer.getUrl("/upload-slow").toURI().toString();
+        action.run();
+      } finally {
+        SlowServlet.releaseRequest.countDown();
+      }
+    }
+
+    assertThat(SlowServlet.requestStarted.getCount()).isEqualTo(0);
+    assertUploadFailedAndCleanedUp("timeout");
+  }
+
+  @Test
+  void uploadToBsa_authTokenThrows_doesNotCreateTempFile() {
+    persistActiveDomain("foobar.tld");
+    when(bsaCredential.getAuthToken()).thenThrow(new BsaException("auth failure", false));
+
+    BsaException thrown = assertThrows(BsaException.class, action::run);
+
+    assertThat(thrown).hasMessageThat().contains("auth failure");
+    assertThat(capturedTempFile.get()).isNull();
+    assertThat(capturedClient.get()).isNull();
+  }
+
+  @Test
+  void uploadToBsa_tempFileWriteFailure_failsAndDeletesTempPath() {
+    persistActiveDomain("foobar.tld");
+    action =
+        new UploadBsaUnavailableDomainsAction(
+            clock, bsaCredential, gcsUtils, emailSender, BUCKET, API_URL, response) {
+          @Override
+          Path createTempGzipFile() throws IOException {
+            // Returning a directory causes Files.newOutputStream(...) to fail with IOException
+            // deterministically regardless of OS user privileges, while still exercising finally
+            // deletion when client has not yet been initialized.
+            Path dir = Files.createTempDirectory("bsa-write-failure-test-");
+            capturedTempFile.set(dir);
+            return dir;
+          }
+
+          @Override
+          OkHttpClient createHttpClient() {
+            OkHttpClient client = super.createHttpClient();
+            capturedClient.set(client);
+            return client;
+          }
+        };
+
+    action.run();
+
+    assertUploadFailedAndDeletedTempFile("Error while attempting to upload to BSA:");
+    assertThat(capturedClient.get()).isNull();
   }
 
   @Test
   void uploadToBsa_dualStackHostname_usesIpv4Address() throws Exception {
     persistActiveDomain("foobar.tld");
-    var testServer = startTestServer("127.0.0.1");
     AtomicReference<String> lookedUpHost = new AtomicReference<>();
-    action.apiUrl = String.format("http://bsa.test:%d/upload", testServer.getPort());
-    action.dns =
-        hostname -> {
-          lookedUpHost.set(hostname);
-          return ImmutableList.of(
-              InetAddresses.forString("2001:db8::1"), InetAddresses.forString("127.0.0.1"));
-        };
-    try {
+    action.connectionSpecs = ImmutableList.of(ConnectionSpec.CLEARTEXT);
+    try (RunningTestServer testServer = startTestServer()) {
+      action.apiUrl = String.format("http://bsa.test:%d/upload", testServer.getPort());
+      action.dns =
+          hostname -> {
+            lookedUpHost.set(hostname);
+            return ImmutableList.of(
+                InetAddresses.forString("2001:db8::1"), InetAddresses.forString("127.0.0.1"));
+          };
       action.run();
-    } finally {
-      testServer.stop();
     }
 
     assertThat(lookedUpHost.get()).isEqualTo("bsa.test");
     verify(emailSender, times(1)).sendNotification("BSA daily upload completed successfully", "");
     verify(emailSender, never())
         .sendNotification("BSA daily upload completed with errors", "Please see logs for details.");
+    assertTempFileDeleted();
+    assertClientShutDown();
   }
 
-  private TestServer startTestServer() throws Exception {
-    return startTestServer(InetAddress.getLocalHost().getHostAddress());
+  private void assertUploadFailedAndCleanedUp(String expectedPayload) {
+    assertUploadFailedAndDeletedTempFile(expectedPayload);
+    assertClientShutDown();
   }
 
-  private TestServer startTestServer(String host) throws Exception {
+  private void assertUploadFailedAndDeletedTempFile(String expectedPayload) {
+    assertThat(response.getStatus()).isEqualTo(SC_INTERNAL_SERVER_ERROR);
+    assertThat(response.getPayload()).contains(expectedPayload);
+    verify(emailSender, times(1))
+        .sendNotification("BSA daily upload completed with errors", "Please see logs for details.");
+    verify(emailSender, never()).sendNotification("BSA daily upload completed successfully", "");
+    assertTempFileDeleted();
+  }
+
+  private void assertTempFileDeleted() {
+    assertThat(capturedTempFile.get()).isNotNull();
+    assertThat(Files.exists(capturedTempFile.get())).isFalse();
+  }
+
+  private void assertClientShutDown() {
+    assertThat(capturedClient.get()).isNotNull();
+    assertThat(capturedClient.get().dispatcher().executorService().isShutdown()).isTrue();
+    assertThat(capturedClient.get().connectionPool().connectionCount()).isEqualTo(0);
+  }
+
+  private RunningTestServer startTestServer() throws Exception {
     TestServer testServer =
         new TestServer(
-            HostAndPort.fromParts(host, 0),
+            HostAndPort.fromParts("127.0.0.1", 0),
             ImmutableMap.of(),
             ImmutableList.of(
                 Route.route("/upload", Servlet.class),
                 Route.route("/upload-error", ErrorServlet.class),
-                Route.route("/upload-error-multiline", MultilineErrorServlet.class)));
+                Route.route("/upload-error-multiline", MultilineErrorServlet.class),
+                Route.route("/upload-redirect", RedirectServlet.class),
+                Route.route("/upload-slow", SlowServlet.class)));
     testServer.start();
-    newSingleThreadExecutor()
-        .execute(
-            () -> {
-              try {
-                while (true) {
-                  testServer.process();
-                }
-              } catch (InterruptedException e) {
-                // Expected
-              }
-            });
-    return testServer;
+    ExecutorService executor = newSingleThreadExecutor();
+    executor.execute(
+        () -> {
+          try {
+            while (!Thread.currentThread().isInterrupted()) {
+              testServer.process();
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        });
+    return new RunningTestServer(testServer, executor);
+  }
+
+  private static final class RunningTestServer implements AutoCloseable {
+    private final TestServer server;
+    private final ExecutorService executor;
+
+    RunningTestServer(TestServer server, ExecutorService executor) {
+      this.server = server;
+      this.executor = executor;
+    }
+
+    URL getUrl(String path) {
+      return server.getUrl(path);
+    }
+
+    int getPort() {
+      return server.getPort();
+    }
+
+    @Override
+    public void close() {
+      try {
+        server.stop();
+      } finally {
+        executor.shutdownNow();
+        try {
+          executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    }
   }
 
   @MultipartConfig(
@@ -432,47 +669,86 @@ public class UploadBsaUnavailableDomainsActionTest {
       )
   public static class Servlet extends HttpServlet {
     private static final FluentLogger logger = FluentLogger.forEnclosingClass();
+    static final AtomicInteger requestCount = new AtomicInteger();
+    static final AtomicReference<String> lastAuthHeader = new AtomicReference<>();
+    static final AtomicReference<String> lastSubmittedFileName = new AtomicReference<>();
+    static final AtomicReference<String> lastZoneChecksum = new AtomicReference<>();
+    static final AtomicReference<byte[]> lastRawGzipBytes = new AtomicReference<>();
+    static final AtomicReference<String> lastGunzippedContent = new AtomicReference<>();
+
+    static void reset() {
+      requestCount.set(0);
+      lastAuthHeader.set(null);
+      lastSubmittedFileName.set(null);
+      lastZoneChecksum.set(null);
+      lastRawGzipBytes.set(null);
+      lastGunzippedContent.set(null);
+    }
 
     @Override
     protected void doPost(HttpServletRequest req, HttpServletResponse resp)
         throws ServletException, IOException {
+      requestCount.incrementAndGet();
+      lastAuthHeader.set(req.getHeader("Authorization"));
       String checkSum = null;
-      String content = null;
+      byte[] rawGzipBytes = null;
       try {
         for (Part part : req.getParts()) {
           switch (part.getName()) {
             case "zone" -> checkSum = readChecksum(part);
-            case "file" -> content = readGzipped(part);
+            case "file" -> {
+              lastSubmittedFileName.set(part.getSubmittedFileName());
+              rawGzipBytes = readRawBytes(part);
+            }
           }
         }
-      } catch (Exception e) {
-        logger.atInfo().withCause(e).log("");
+      } catch (IOException | ServletException e) {
+        logger.atInfo().withCause(e).log("Failed to parse multipart upload.");
       }
-      int status = checkSum == null || content == null ? 400 : 200;
-      resp.setStatus(status);
+      lastZoneChecksum.set(checkSum);
+      lastRawGzipBytes.set(rawGzipBytes);
       resp.setContentType("text/plain");
+      if (checkSum == null || rawGzipBytes == null) {
+        resp.setStatus(SC_BAD_REQUEST);
+        try (PrintWriter writer = resp.getWriter()) {
+          writer.print("Missing zone or file part");
+        }
+        return;
+      }
+      String actualCheckSum = Hashing.sha512().hashBytes(rawGzipBytes).toString();
+      if (!actualCheckSum.equals(checkSum)) {
+        resp.setStatus(SC_BAD_REQUEST);
+        try (PrintWriter writer = resp.getWriter()) {
+          writer.printf("Checksum mismatch: expected [%s], actual [%s]", checkSum, actualCheckSum);
+        }
+        return;
+      }
+      String content = gunzip(rawGzipBytes);
+      lastGunzippedContent.set(content);
+      resp.setStatus(SC_OK);
       try (PrintWriter writer = resp.getWriter()) {
         writer.printf("Checksum: [%s]\n%s\n", checkSum, content);
       }
     }
 
-    private String readChecksum(Part part) {
+    private String readChecksum(Part part) throws IOException {
       try (InputStream is = part.getInputStream()) {
         return new Gson()
             .fromJson(new String(ByteStreams.toByteArray(is), UTF_8), Map.class)
             .getOrDefault("checkSum", "Not found")
             .toString();
-      } catch (IOException e) {
-        throw new RuntimeException(e);
       }
     }
 
-    private String readGzipped(Part part) {
-      try (InputStream is = part.getInputStream();
-          GZIPInputStream gis = new GZIPInputStream(is)) {
+    private byte[] readRawBytes(Part part) throws IOException {
+      try (InputStream is = part.getInputStream()) {
+        return ByteStreams.toByteArray(is);
+      }
+    }
+
+    private String gunzip(byte[] compressedBytes) throws IOException {
+      try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(compressedBytes))) {
         return new String(ByteStreams.toByteArray(gis), UTF_8);
-      } catch (IOException e) {
-        throw new RuntimeException(e);
       }
     }
   }
@@ -496,6 +772,45 @@ public class UploadBsaUnavailableDomainsActionTest {
       try (PrintWriter writer = resp.getWriter()) {
         writer.print("upstream failure\r\nforged log line");
       }
+    }
+  }
+
+  public static class RedirectServlet extends HttpServlet {
+    static volatile int redirectStatus = SC_MOVED_TEMPORARILY;
+
+    static void reset() {
+      redirectStatus = SC_MOVED_TEMPORARILY;
+    }
+
+    @Override
+    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+      resp.setStatus(redirectStatus);
+      resp.setHeader("Location", "/upload");
+      resp.setContentType("text/plain");
+      try (PrintWriter writer = resp.getWriter()) {
+        writer.print("redirecting");
+      }
+    }
+  }
+
+  public static class SlowServlet extends HttpServlet {
+    static volatile CountDownLatch requestStarted = new CountDownLatch(1);
+    static volatile CountDownLatch releaseRequest = new CountDownLatch(1);
+
+    static void reset() {
+      requestStarted = new CountDownLatch(1);
+      releaseRequest = new CountDownLatch(1);
+    }
+
+    @Override
+    protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+      requestStarted.countDown();
+      try {
+        releaseRequest.await(30, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      resp.setStatus(SC_OK);
     }
   }
 }

@@ -613,22 +613,23 @@ both.
         newline-delimited, trailing newline).
     *   This serves as an audit record of the uploaded data.
 
-3.  **Streaming Multipart Upload to BSA**:
-    *   Calculates a SHA-512 checksum across all domain lines in the set:
-        `Hashing.sha512().newHasher().putString(name + "\n", UTF_8)`.
+3.  **Compressed Multipart Upload to BSA**:
+    *   Streams the gzipped domain list once through a Guava
+        `HashingOutputStream(Hashing.sha512(), ...)` into a temporary `.gz` file
+        on disk (deleted in `finally`) so the computed SHA-512 matches the exact
+        compressed bytes uploaded without buffering the full payload in JVM
+        heap.
     *   Constructs an HTTP `POST` multipart form request (`MultipartBody.FORM`)
         sent to `bsaUploadUnavailableDomainsUrl` with an `Authorization: Bearer`
-        header:
-        *   **Form Part `"zone"`**: A JSON payload containing the SHA-512 hash:
+        header via an IPv4-only, TLS-only `OkHttpClient` with redirects disabled
+        and explicit connect/read/write/call timeouts:
+        *   **Form Part `"zone"`**: A JSON payload containing the SHA-512 hash
+            of the uploaded `.gz` file:
             ```json
             {"checkSum": "<sha512_hex_string>"}
             ```
-        *   **Form Part `"file"`**: The domain list compressed with gzip
+        *   **Form Part `"file"`**: The gzipped domain list temporary file
             (`unavailable_domains_<runTime>.txt.gz`).
-    *   **Memory Efficiency**: To stream large lists without exhausting JVM heap
-        memory, a background thread pipes data through a `PipedOutputStream`
-        into a `GZIPOutputStream`, connected to a `PipedInputStream` consumed by
-        a custom `StreamingRequestBody`.
 
 4.  **Operator Notification**:
     *   Sends an email notification via `BsaEmailSender` reporting whether the
