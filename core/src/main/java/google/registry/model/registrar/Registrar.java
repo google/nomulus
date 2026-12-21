@@ -37,6 +37,7 @@ import static google.registry.util.PasswordUtils.SALT_SUPPLIER;
 import static google.registry.util.PasswordUtils.hashPassword;
 import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 import static google.registry.util.X509Utils.getCertificateHash;
+import static google.registry.util.X509Utils.isValidCertificateHash;
 import static google.registry.util.X509Utils.loadCertificate;
 import static java.util.Comparator.comparing;
 import static java.util.function.Predicate.isEqual;
@@ -926,12 +927,7 @@ public class Registrar extends UpdateAutoTimestampEntity implements Buildable, J
                   hash -> {
                     checkArgumentNotNull(hash, "Revoked client certificate hash cannot be null");
                     checkArgument(
-                        base64().omitPadding().canDecode(hash),
-                        "Invalid base64 SHA-256 certificate hash: %s",
-                        hash);
-                    byte[] decoded = base64().omitPadding().decode(hash);
-                    checkArgument(
-                        decoded.length == 32 && base64().omitPadding().encode(decoded).equals(hash),
+                        isValidCertificateHash(hash),
                         "Invalid base64 SHA-256 certificate hash: %s",
                         hash);
                     return hash;
