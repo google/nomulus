@@ -17,6 +17,14 @@ spec:
       serviceAccountName: nomulus
       nodeSelector:
         cloud.google.com/machine-family: c4
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        nodeTaintsPolicy: Honor
+        labelSelector:
+          matchLabels:
+            traffic: epp-all
       containers:
       - name: epp-server
         image: gcr.io/GCP_PROJECT/nomulus
@@ -37,14 +45,15 @@ spec:
             # explicit pod-slots 0 is required in order to downgrade node
             # class from performance, which has implicit pod-slots 1
             cloud.google.com/pod-slots: 0
-            cpu: "1200m"
+            cpu: "750m"
+            # Keep above peak usage (2 GiB heap + non-heap) to avoid eviction.
             memory: "3Gi"
           limits:
             # explicit pod-slots 0 is required in order to downgrade node
             # class from performance, which has implicit pod-slots 1
             cloud.google.com/pod-slots: 0
             cpu: "2000m"
-            memory: "6Gi"
+            memory: "4Gi"
         args: [ENVIRONMENT]
         env:
         - name: TCP_SERVER_ENABLED
@@ -77,15 +86,22 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: epp-server
-  minReplicas: 2
-  maxReplicas: 10
+  minReplicas: 8
+  maxReplicas: 16
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 3600
+      policies:
+      - type: Pods
+        value: 1
+        periodSeconds: 300
   metrics:
   - type: Resource
     resource:
       name: cpu
       target:
         type: Utilization
-        averageUtilization: 80
+        averageUtilization: 70
 ---
 apiVersion: v1
 kind: Service
