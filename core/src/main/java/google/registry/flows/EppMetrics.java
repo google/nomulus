@@ -16,11 +16,13 @@ package google.registry.flows;
 
 import static com.google.monitoring.metrics.EventMetric.DEFAULT_FITTER;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.monitoring.metrics.EventMetric;
 import com.google.monitoring.metrics.IncrementableMetric;
 import com.google.monitoring.metrics.LabelDescriptor;
 import com.google.monitoring.metrics.MetricRegistryImpl;
+import google.registry.model.eppoutput.Result.Code;
 import google.registry.monitoring.whitebox.EppMetric;
 import jakarta.inject.Inject;
 
@@ -46,6 +48,13 @@ public class EppMetrics {
               "The traffic type of the command; one of CANARY, PROBER, or REAL."),
           LabelDescriptor.create("status", "The return status of the command."));
 
+  private static final ImmutableSet<LabelDescriptor> LABEL_DESCRIPTORS_LOGIN_AUTH =
+      ImmutableSet.of(
+          LabelDescriptor.create("client_id", "The name of the client."),
+          LabelDescriptor.create(
+              "auth_mechanism",
+              "The client certificate authentication mechanism (hostname or fingerprint)."));
+
   private static final IncrementableMetric eppRequestsByRegistrar =
       MetricRegistryImpl.getDefault()
           .newIncrementableMetric(
@@ -61,6 +70,15 @@ public class EppMetrics {
               "Count of EPP Requests By TLD",
               "count",
               LABEL_DESCRIPTORS_BY_TLD);
+
+  @VisibleForTesting
+  static final IncrementableMetric eppLoginAuth =
+      MetricRegistryImpl.getDefault()
+          .newIncrementableMetric(
+              "/epp/login_auth",
+              "Count of EPP Logins By Certificate Auth Mechanism",
+              "count",
+              LABEL_DESCRIPTORS_LOGIN_AUTH);
 
   private static final EventMetric requestTime =
       MetricRegistryImpl.getDefault()
@@ -91,6 +109,11 @@ public class EppMetrics {
         metric.getCommandName().orElse(""), metric.getRegistrarId().orElse(""), eppStatusCode);
     eppRequestsByTld.increment(
         metric.getCommandName().orElse(""), metric.getTld().orElse(""), eppStatusCode);
+    if (metric.getCertAuthMechanism().isPresent()
+        && metric.getStatus().map(Code::isSuccess).orElse(false)) {
+      eppLoginAuth.increment(
+          metric.getRegistrarId().orElse(""), metric.getCertAuthMechanism().get().getMetricLabel());
+    }
   }
 
   /** Records the server-side processing time for an EPP request. */

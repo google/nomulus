@@ -32,7 +32,25 @@ public record EppMetric(
     Optional<String> commandName,
     Optional<String> registrarId,
     Optional<String> tld,
-    Optional<Code> status) {
+    Optional<Code> status,
+    Optional<CertificateAuthMechanism> certAuthMechanism) {
+
+  /** The client certificate mechanism that authenticated an EPP login. */
+  public enum CertificateAuthMechanism {
+    HOSTNAME("hostname"),
+    FINGERPRINT("fingerprint");
+
+    private final String metricLabel;
+
+    CertificateAuthMechanism(String metricLabel) {
+      this.metricLabel = metricLabel;
+    }
+
+    /** Returns the lowercase label value emitted to Cloud Monitoring. */
+    public String getMetricLabel() {
+      return metricLabel;
+    }
+  }
 
   /** Create an {@link Builder}. */
   public static Builder builder() {
@@ -71,6 +89,10 @@ public record EppMetric(
 
   public Optional<Code> getStatus() {
     return status;
+  }
+
+  public Optional<CertificateAuthMechanism> getCertAuthMechanism() {
+    return certAuthMechanism;
   }
 
   /** A builder to create instances of {@link EppMetric}. */
@@ -125,6 +147,9 @@ public record EppMetric(
     }
 
     public abstract Builder setStatus(Code code);
+
+    public abstract Builder setCertAuthMechanism(
+        Optional<CertificateAuthMechanism> certAuthMechanism);
 
     Builder setClock(Clock clock) {
       this.clock = clock;

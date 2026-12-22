@@ -51,6 +51,7 @@ import google.registry.flows.TlsCredentials.UntrustedRegistrarCertificateExcepti
 import google.registry.flows.TransportCredentials.BadRegistrarPasswordException;
 import google.registry.flows.certs.CertificateChecker;
 import google.registry.model.registrar.Registrar;
+import google.registry.monitoring.whitebox.EppMetric.CertificateAuthMechanism;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
 import google.registry.request.HttpException.BadRequestException;
@@ -1261,12 +1262,91 @@ final class TlsCredentialsTest {
                     .setAllowedEppClientCertificateHostnames(
                         ImmutableSet.of("epp.registrar.example")));
 
-    createTlsCredentials(Optional.of(SAMPLE_CERT3_HASH), true, elevenWrongHostnames())
-        .validate(registrar, "password2");
+    assertThat(
+            createTlsCredentials(Optional.of(SAMPLE_CERT3_HASH), true, elevenWrongHostnames())
+                .validateAndGetAuthMechanism(registrar, "password2"))
+        .hasValue(CertificateAuthMechanism.FINGERPRINT);
     assertBoundedSanitizedHostnamesWarning(
         "Client certificate for registrar TheRegistrar fell back to pinned",
         "no matching allowed hostname",
         SAMPLE_CERT3_HASH);
+  }
+
+  @Test
+  void testValidateAndGetAuthMechanism_returnsHostnameAndPinnedFingerprint() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    Registrar dualRegistrar =
+        persistTheRegistrar(
+            b ->
+                b.setClientCertificate(SAMPLE_CERT3, NOW)
+                    .setAllowedEppClientCertificateHostnames(
+                        ImmutableSet.of("epp.registrar.example")));
+    assertThat(
+            createTlsCredentials(
+                    Optional.of(SAMPLE_CERT2_HASH), true, ImmutableSet.of("epp.registrar.example"))
+                .validateAndGetAuthMechanism(dualRegistrar, "password2"))
+        .hasValue(CertificateAuthMechanism.HOSTNAME);
+
+    Registrar pinnedOnlyRegistrar =
+        persistTheRegistrar(
+            b ->
+                b.setClientCertificate(SAMPLE_CERT3, NOW)
+                    .setAllowedEppClientCertificateHostnames(ImmutableSet.of()));
+    assertThat(
+            createTlsCredentials(Optional.of(SAMPLE_CERT3_HASH), false, ImmutableSet.of())
+                .validateAndGetAuthMechanism(pinnedOnlyRegistrar, "password2"))
+        .hasValue(CertificateAuthMechanism.FINGERPRINT);
+  }
+
+  @Test
+  void testValidateAndGetAuthMechanism_bypassReturnsEmpty() throws Exception {
+    Registrar unconfiguredRegistrar =
+        persistTheRegistrar(
+            b ->
+                b.setClientCertificate(null, NOW)
+                    .setFailoverClientCertificate(null, NOW)
+                    .setAllowedEppClientCertificateHostnames(ImmutableSet.of()));
+    assertThat(
+            createTlsCredentials(
+                    false, Optional.empty(), false, ImmutableSet.of(), Optional.of("192.168.1.1"))
+                .validateAndGetAuthMechanism(unconfiguredRegistrar, "password2"))
+        .isEmpty();
+
+    Registrar revokedOnlyRegistrar =
+        persistTheRegistrar(
+            b ->
+                b.setClientCertificate(null, NOW)
+                    .setFailoverClientCertificate(null, NOW)
+                    .setAllowedEppClientCertificateHostnames(ImmutableSet.of())
+                    .setRevokedClientCertificateHashes(ImmutableSet.of(SAMPLE_CERT_HASH)));
+    assertThat(
+            createTlsCredentials(
+                    false,
+                    Optional.of(SAMPLE_CERT2_HASH),
+                    false,
+                    ImmutableSet.of(),
+                    Optional.of("192.168.1.1"))
+                .validateAndGetAuthMechanism(revokedOnlyRegistrar, "password2"))
+        .isEmpty();
+  }
+
+  @Test
+  void testValidate_wrongPasswordSuppressesFallbackWarning() {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    Registrar dualRegistrar =
+        persistTheRegistrar(
+            b ->
+                b.setClientCertificate(SAMPLE_CERT3, NOW)
+                    .setAllowedEppClientCertificateHostnames(
+                        ImmutableSet.of("epp.registrar.example")));
+
+    logHandler.clear();
+    assertThrows(
+        BadRegistrarPasswordException.class,
+        () ->
+            createTlsCredentials(Optional.of(SAMPLE_CERT3_HASH), false, ImmutableSet.of())
+                .validate(dualRegistrar, "wrong-password"));
+    assertNoFallbackWarningLogged();
   }
 
   @Test
