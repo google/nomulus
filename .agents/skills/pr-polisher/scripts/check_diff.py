@@ -379,7 +379,11 @@ def check_diff_anti_patterns(diff=None):
     redundant_tx_pattern = re.compile(r'tm\(\)\.transact\(\s*\(\)\s*->\s*tm\(\)\.reTransact')
     mutable_collection_pattern = re.compile(r'new\s+(ArrayList|HashMap|HashSet)\s*[<()]')
     trailing_space_pattern = re.compile(r'[ \t]+$')
-    debug_print_pattern = re.compile(r'(System\.(out|err)\.print|\.printStackTrace\(\))')
+    system_print_pattern = re.compile(r'System\.(out|err)\.print')
+    print_stack_trace_pattern = re.compile(r'\.printStackTrace\(\)')
+    cli_tool_pattern = re.compile(
+        r'^core/src/(?:main|nonprod)/java/google/registry/tools/'
+        r'(?!server/|params/)(?:(?:[^/]+/)*[^/]*Command|RegistryCli|ForwardingServerReceiver|CreateCdnsTld)\.java$')
     todo_pattern = re.compile(r'\b(TODO|FIXME)\b')
     unnecessary_cast_pattern = re.compile(r'\(\s*(?:Instant|ImmutableSet|ImmutableList|ImmutableMap)(?:<[^>]+>)?\s*\)')
     instant_tostring_pattern = re.compile(r'(?i)(?:instant|time|now|clock\.now\(\))\.toString\(\)')
@@ -423,7 +427,10 @@ def check_diff_anti_patterns(diff=None):
             # Skip regex definitions in this script from triggering false positives
             if current_file != SCRIPT_PATH and 're.compile' not in code_line:
                 # Debug prints
-                if debug_print_pattern.search(code_line):
+                is_cli_tool = bool(cli_tool_pattern.match(current_file))
+                if print_stack_trace_pattern.search(code_line) or (
+                    not is_cli_tool and system_print_pattern.search(code_line)
+                ):
                     log_error(f"[{current_file}] Found leftover debug print or stack trace (System. out. println / printStackTrace).")
 
                 # TODOs / FIXMEs
