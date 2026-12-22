@@ -23,6 +23,7 @@ import com.google.common.truth.FailureMetadata;
 import com.google.common.truth.Subject;
 import google.registry.model.eppoutput.Result.Code;
 import google.registry.monitoring.whitebox.EppMetric;
+import google.registry.monitoring.whitebox.EppMetric.CertificateAuthMechanism;
 import google.registry.testing.TruthChainer.And;
 import java.util.Optional;
 
@@ -66,6 +67,17 @@ public class EppMetricSubject extends Subject {
   public And<EppMetricSubject> hasNoTld() {
     if (actual.getTld().isPresent()) {
       failWithActual(simpleFact("expected to have no tld"));
+    }
+    return new And<>(this);
+  }
+
+  public And<EppMetricSubject> hasCertAuthMechanism(CertificateAuthMechanism mechanism) {
+    return hasValue(mechanism, actual.getCertAuthMechanism(), "getCertAuthMechanism()");
+  }
+
+  public And<EppMetricSubject> hasNoCertAuthMechanism() {
+    if (actual.getCertAuthMechanism().isPresent()) {
+      failWithActual(simpleFact("expected to have no certAuthMechanism"));
     }
     return new And<>(this);
   }

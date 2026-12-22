@@ -40,6 +40,7 @@ import google.registry.flows.EppException.AuthenticationErrorException;
 import google.registry.flows.certs.CertificateChecker;
 import google.registry.flows.certs.CertificateChecker.InsecureCertificateException;
 import google.registry.model.registrar.Registrar;
+import google.registry.monitoring.whitebox.EppMetric.CertificateAuthMechanism;
 import google.registry.request.Header;
 import google.registry.request.HttpException.BadRequestException;
 import google.registry.request.RequestScope;
@@ -132,13 +133,49 @@ public class TlsCredentials implements TransportCredentials {
     }
   }
 
+  private record FallbackInfo(HostnameFailureReason reason, String presentedHash) {}
+
+  record CertificateValidationResult(
+      Optional<CertificateAuthMechanism> authMechanism, Optional<FallbackInfo> fallbackInfo) {}
+
+  /**
+   * Result of validating TLS credentials, including the matched password hash algorithm and the
+   * client certificate authentication mechanism (empty if certificate checks were bypassed).
+   */
+  public record ValidationResult(
+      HashAlgorithm hashAlgorithm, Optional<CertificateAuthMechanism> certAuthMechanism) {}
+
   @Override
   @CanIgnoreReturnValue
-  public HashAlgorithm validate(Registrar registrar, String password)
+  public final HashAlgorithm validate(Registrar registrar, String password)
+      throws AuthenticationErrorException {
+    return validateWithResult(registrar, password).hashAlgorithm();
+  }
+
+  /**
+   * Validates the registrar's IP, client certificate, and password, returning both the matched
+   * password {@link HashAlgorithm} and the certificate authentication mechanism used (or empty if
+   * certificate checks were bypassed).
+   */
+  public ValidationResult validateWithResult(Registrar registrar, String password)
       throws AuthenticationErrorException {
     validateIp(registrar);
-    validateCertificate(registrar);
-    return validatePassword(registrar, password);
+    CertificateValidationResult certResult = validateCertificate(registrar);
+    HashAlgorithm hashAlgorithm = validatePassword(registrar, password);
+    // Log Stage 2 fallback only after password verification succeeds so wrong-password attempts
+    // with a valid pinned certificate cannot spam migration fallback warnings.
+    certResult
+        .fallbackInfo()
+        .ifPresent(
+            fallback ->
+                logger.atWarning().log(
+                    "Client certificate for registrar %s fell back to pinned fingerprint (%s;"
+                        + " hash=%s, hostnames=%s).",
+                    registrar.getRegistrarId(),
+                    fallback.reason().logReason,
+                    fallback.presentedHash(),
+                    formatHostnamesForLog(clientCertificateHostnames)));
+    return new ValidationResult(hashAlgorithm, certResult.authMechanism());
   }
 
   /**
@@ -179,7 +216,8 @@ public class TlsCredentials implements TransportCredentials {
   }
 
   @VisibleForTesting
-  void validateCertificate(Registrar registrar) throws AuthenticationErrorException {
+  CertificateValidationResult validateCertificate(Registrar registrar)
+      throws AuthenticationErrorException {
     // 1. Always reject revoked client certificates regardless of auth mechanism or config.
     validatePresentedCertificateNotRevoked(registrar);
 
@@ -193,13 +231,13 @@ public class TlsCredentials implements TransportCredentials {
       if (!hasRevokedCerts) {
         // If the environment is configured to allow missing SSL certificates and none is
         // configured, then bypass the certificate checks.
-        return;
+        return new CertificateValidationResult(Optional.empty(), Optional.empty());
       }
       // Revocation entries exist, so require a canonical certificate hash before bypassing to
       // ensure an omitted, blank, or non-canonical header cannot slip past the revocation check.
       String presentedHash = requirePresentCertificateHash(registrar);
       requireCanonicalCertificateHash(registrar, presentedHash);
-      return;
+      return new CertificateValidationResult(Optional.empty(), Optional.empty());
     }
 
     // Check that the request included a non-blank certificate hash before attempting either
@@ -217,7 +255,8 @@ public class TlsCredentials implements TransportCredentials {
           .isEmpty()) {
         hostnameFailure = Optional.of(HostnameFailureReason.HOSTNAME_MISMATCH);
       } else {
-        return;
+        return new CertificateValidationResult(
+            Optional.of(CertificateAuthMechanism.HOSTNAME), Optional.empty());
       }
     }
 
@@ -225,16 +264,9 @@ public class TlsCredentials implements TransportCredentials {
     // or Stage 1/2 fallback when hostname auth failed).
     if (hasPinnedCert && matchesPinnedCertificateHash(registrar, presentedHash)) {
       validateMatchedPinnedCertificate(registrar);
-      hostnameFailure.ifPresent(
-          reason ->
-              logger.atWarning().log(
-                  "Client certificate for registrar %s fell back to pinned fingerprint (%s;"
-                      + " hash=%s, hostnames=%s).",
-                  registrar.getRegistrarId(),
-                  reason.logReason,
-                  presentedHash,
-                  formatHostnamesForLog(clientCertificateHostnames)));
-      return;
+      return new CertificateValidationResult(
+          Optional.of(CertificateAuthMechanism.FINGERPRINT),
+          hostnameFailure.map(reason -> new FallbackInfo(reason, presentedHash)));
     }
 
     // 4. Both applicable checks failed; log once and throw the most specific error.
