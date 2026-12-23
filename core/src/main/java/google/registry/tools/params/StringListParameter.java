@@ -14,6 +14,8 @@
 
 package google.registry.tools.params;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -33,5 +35,31 @@ public class StringListParameter extends ParameterConverterValidator<List<String
       return ImmutableList.of();
     }
     return Splitter.on(',').trimResults().omitEmptyStrings().splitToList(value);
+  }
+
+  /**
+   * Strict variant that returns an empty list only when the raw argument is empty ({@code ""});
+   * whitespace-only values, comma-only values, and empty comma-separated elements are rejected with
+   * {@link IllegalArgumentException} (or {@link com.beust.jcommander.ParameterException} when wired
+   * with {@code validateWith}) instead of silently clearing or dropping entries.
+   */
+  public static final class Strict extends ParameterConverterValidator<List<String>> {
+
+    public Strict() {
+      super("Must be empty or a comma-delimited list of non-empty values.");
+    }
+
+    @Override
+    public List<String> convert(String value) {
+      if (Strings.isNullOrEmpty(value)) {
+        return ImmutableList.of();
+      }
+      List<String> elements = Splitter.on(',').trimResults().splitToList(value);
+      checkArgument(
+          elements.stream().noneMatch(String::isEmpty),
+          "List must not contain empty elements: %s",
+          value);
+      return elements;
+    }
   }
 }

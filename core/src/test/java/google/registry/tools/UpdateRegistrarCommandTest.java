@@ -14,10 +14,14 @@
 
 package google.registry.tools;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT2_HASH;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT3;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT3_HASH;
+import static google.registry.testing.CertificateSamples.SAMPLE_CERT_HASH;
 import static google.registry.testing.DatabaseHelper.createTlds;
 import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.newTld;
@@ -43,12 +47,15 @@ import google.registry.util.CidrAddressBlock;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.stream.IntStream;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /** Unit tests for {@link UpdateRegistrarCommand}. */
 class UpdateRegistrarCommandTest extends CommandTestCase<UpdateRegistrarCommand> {
+
+  private static final Instant NOW = Instant.parse("2020-11-01T00:00:00Z");
 
   @BeforeEach
   void beforeEach() {
@@ -61,6 +68,7 @@ class UpdateRegistrarCommandTest extends CommandTestCase<UpdateRegistrarCommand>
             2048,
             ImmutableSet.of("secp256r1", "secp384r1"),
             fakeClock);
+    command.printStream = System.out;
   }
 
   @Test
@@ -1022,6 +1030,596 @@ class UpdateRegistrarCommandTest extends CommandTestCase<UpdateRegistrarCommand>
     assertThat(thrown)
         .hasMessageThat()
         .isEqualTo("Provided email lolcat is not a valid email address");
+  }
+
+  @Test
+  void testSuccess_allowedEppClientCertHostnames() throws Exception {
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames()).isEmpty();
+    runCommand(
+        "--allowed_epp_client_cert_hostnames=EPP.Example.TLD., epp.みんな, epp.example.tld",
+        "--force",
+        "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld", "epp.xn--q9jyb4c")
+        .inOrder();
+  }
+
+  @Test
+  void testSuccess_allowedEppClientCertHostnames_replacesWholeList() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(
+                ImmutableList.of("old1.example.tld", "old2.example.tld"))
+            .build());
+    runCommand("--allowed_epp_client_cert_hostnames=new.example.tld", "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("new.example.tld");
+  }
+
+  @Test
+  void testSuccess_clearAllowedEppClientCertHostnames_useEmpty() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .build());
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .isNotEmpty();
+    runCommand("--allowed_epp_client_cert_hostnames=", "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames()).isEmpty();
+    assertInStdout(
+        """
+        allowedEppClientCertificateHostnames:
+            REMOVED: [epp.example.tld]
+            FINAL CONTENTS: []
+        """);
+  }
+
+  @Test
+  void testSuccess_clearAllowedEppClientCertHostnames_spaceSeparatedEmpty() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .build());
+    runCommand("--allowed_epp_client_cert_hostnames", "", "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames()).isEmpty();
+    assertInStdout(
+        """
+        allowedEppClientCertificateHostnames:
+            REMOVED: [epp.example.tld]
+            FINAL CONTENTS: []
+        """);
+  }
+
+  @Test
+  void testFailure_allowedEppClientCertHostnames_whitespaceCommaOnlyDoesNotClearList() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .build());
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () -> runCommand("--allowed_epp_client_cert_hostnames= , ", "--force", "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--allowed_epp_client_cert_hostnames");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld");
+  }
+
+  @Test
+  void testFailure_allowedEppClientCertHostnames_trailingCommaRejected() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .build());
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () ->
+                runCommand(
+                    "--allowed_epp_client_cert_hostnames=epp2.example.tld,",
+                    "--force",
+                    "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--allowed_epp_client_cert_hostnames");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld");
+  }
+
+  @Test
+  void testSuccess_revokedCertHashes() throws Exception {
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes()).isEmpty();
+    runCommand(
+        "--revoked_cert_hashes="
+            + SAMPLE_CERT_HASH
+            + ", "
+            + SAMPLE_CERT2_HASH
+            + ","
+            + SAMPLE_CERT_HASH,
+        "--force",
+        "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH)
+        .inOrder();
+  }
+
+  @Test
+  void testSuccess_revokedCertHashes_replacesWholeList() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand("--revoked_cert_hashes=" + SAMPLE_CERT3_HASH, "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT3_HASH);
+    assertInStdout(
+        String.format(
+            """
+            revokedClientCertificateHashes:
+                ADDED: [%s]
+                REMOVED: [%s]
+                FINAL CONTENTS: [%s]
+            """,
+            SAMPLE_CERT3_HASH, SAMPLE_CERT_HASH, SAMPLE_CERT3_HASH));
+  }
+
+  @Test
+  void testSuccess_clearRevokedCertHashes_useEmpty() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes()).isNotEmpty();
+    runCommand("--revoked_cert_hashes=", "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes()).isEmpty();
+    assertInStdout(
+        String.format(
+            """
+            revokedClientCertificateHashes:
+                REMOVED: [%s]
+                FINAL CONTENTS: []
+            """,
+            SAMPLE_CERT_HASH));
+  }
+
+  @Test
+  void testSuccess_clearRevokedCertHashes_spaceSeparatedEmpty() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand("--revoked_cert_hashes", "", "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes()).isEmpty();
+    assertInStdout(
+        String.format(
+            """
+            revokedClientCertificateHashes:
+                REMOVED: [%s]
+                FINAL CONTENTS: []
+            """,
+            SAMPLE_CERT_HASH));
+  }
+
+  @Test
+  void testFailure_revokedCertHashes_whitespaceCommaOnlyDoesNotClearList() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () -> runCommand("--revoked_cert_hashes= , ", "--force", "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--revoked_cert_hashes");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testFailure_revokedCertHashes_trailingCommaRejected() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () ->
+                runCommand(
+                    "--revoked_cert_hashes=" + SAMPLE_CERT2_HASH + ",", "--force", "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--revoked_cert_hashes");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testSuccess_addRevokedCertHashes_appendsToExistingAndPrintsDiff() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand(
+        "--add_revoked_cert_hashes=" + SAMPLE_CERT2_HASH + ", " + SAMPLE_CERT3_HASH,
+        "--force",
+        "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT3_HASH, SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH);
+    assertInStdout("revokedClientCertificateHashes:", "ADDED:");
+    assertNotInStdout("REMOVED:");
+  }
+
+  @Test
+  void testSuccess_addRevokedCertHashes_withDuplicatesIsIdempotent() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand(
+        "--add_revoked_cert_hashes=" + SAMPLE_CERT_HASH + "," + SAMPLE_CERT2_HASH,
+        "--force",
+        "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH)
+        .inOrder();
+    assertInStdout(
+        String.format(
+            """
+            revokedClientCertificateHashes:
+                ADDED: [%s]
+                FINAL CONTENTS: [%s, %s]
+            """,
+            SAMPLE_CERT2_HASH, SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH));
+  }
+
+  @Test
+  void testSuccess_addRevokedCertHashes_multipleRegistrarsPreservesDistinctExistingHashes()
+      throws Exception {
+    persistResource(
+        loadRegistrar("TheRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT2_HASH))
+            .build());
+
+    runCommand(
+        "--add_revoked_cert_hashes=" + SAMPLE_CERT3_HASH,
+        "--force",
+        "TheRegistrar",
+        "NewRegistrar");
+    assertThat(loadRegistrar("TheRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH, SAMPLE_CERT3_HASH);
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT2_HASH, SAMPLE_CERT3_HASH);
+  }
+
+  @Test
+  void testSuccess_addRevokedCertHashes_dedupesAgainstExistingAtMaxLimit() throws Exception {
+    int max = Registrar.MAX_REVOKED_CLIENT_CERTIFICATE_HASHES;
+    ImmutableList<String> existing = generateHashes(0, max - 1);
+    ImmutableList<String> added =
+        ImmutableList.of(existing.get(0), generateHashes(max - 1, 1).get(0));
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(existing)
+            .build());
+    runCommand("--add_revoked_cert_hashes=" + String.join(",", added), "--force", "NewRegistrar");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactlyElementsIn(generateHashes(0, max));
+  }
+
+  @Test
+  void testSuccess_unspecifiedCertHostnamesAndRevokedHashes_notChanged() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    runCommand("--password=new_password", "--force", "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes()).containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testSuccess_updateHostnamesPreservesPinnedCertAndRevokedHashes() throws Exception {
+    persistNewRegistrarWithAllCertFields();
+    runCommand("--allowed_epp_client_cert_hostnames=new.example.tld", "--force", "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getClientCertificateHash()).hasValue(SAMPLE_CERT3_HASH);
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("new.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes()).containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testSuccess_updateRevokedHashesPreservesPinnedCertAndHostnames() throws Exception {
+    persistNewRegistrarWithAllCertFields();
+    runCommand("--revoked_cert_hashes=" + SAMPLE_CERT2_HASH, "--force", "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getClientCertificateHash()).hasValue(SAMPLE_CERT3_HASH);
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("old.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes()).containsExactly(SAMPLE_CERT2_HASH);
+  }
+
+  @Test
+  void testSuccess_addRevokedHashesPreservesPinnedCertAndHostnames() throws Exception {
+    persistNewRegistrarWithAllCertFields();
+    runCommand("--add_revoked_cert_hashes=" + SAMPLE_CERT2_HASH, "--force", "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getClientCertificateHash()).hasValue(SAMPLE_CERT3_HASH);
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("old.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT2_HASH, SAMPLE_CERT_HASH)
+        .inOrder();
+  }
+
+  @Test
+  void testSuccess_updateFailoverCertPreservesHostnamesAndRevokedHashes() throws Exception {
+    fakeClock.setTo(NOW);
+    persistNewRegistrarWithAllCertFields();
+    runCommand("--failover_cert_file=" + getCertFilename(SAMPLE_CERT3), "--force", "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getFailoverClientCertificateHash()).hasValue(SAMPLE_CERT3_HASH);
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("old.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes()).containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testSuccess_clearPinnedCertWhileSettingHostnamesAndPrintsDiff() throws Exception {
+    persistResource(
+        loadRegistrar("NewRegistrar").asBuilder().setClientCertificate(SAMPLE_CERT, NOW).build());
+    runCommand(
+        "--cert_file=/dev/null",
+        "--allowed_epp_client_cert_hostnames=epp.example.tld",
+        "--revoked_cert_hashes=" + SAMPLE_CERT_HASH,
+        "--force",
+        "NewRegistrar");
+    Registrar reloaded = loadRegistrar("NewRegistrar");
+    assertThat(reloaded.getClientCertificate()).isEmpty();
+    assertThat(reloaded.getClientCertificateHash()).isEmpty();
+    assertThat(reloaded.getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld");
+    assertThat(reloaded.getRevokedClientCertificateHashes()).containsExactly(SAMPLE_CERT_HASH);
+    assertInStdout(
+        "clientCertificateHash: " + SAMPLE_CERT_HASH + " -> null",
+        """
+        allowedEppClientCertificateHostnames:
+            ADDED: [epp.example.tld]
+            FINAL CONTENTS: [epp.example.tld]
+        """,
+        String.format(
+            """
+            revokedClientCertificateHashes:
+                ADDED: [%s]
+                FINAL CONTENTS: [%s]
+            """,
+            SAMPLE_CERT_HASH, SAMPLE_CERT_HASH));
+  }
+
+  @Test
+  void testSuccess_updateMultipleRegistrars_sharedHostnameAndRevokedHash() throws Exception {
+    runCommand(
+        "--allowed_epp_client_cert_hostnames=shared.gateway.example",
+        "--revoked_cert_hashes=" + SAMPLE_CERT_HASH,
+        "--force",
+        "TheRegistrar",
+        "NewRegistrar");
+    assertThat(loadRegistrar("TheRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("shared.gateway.example");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("shared.gateway.example");
+    assertThat(loadRegistrar("TheRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testFailure_invalidAllowedEppClientCertHostname() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("epp.example.tld"))
+            .build());
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--allowed_epp_client_cert_hostnames=*.example.tld",
+                    "--force",
+                    "NewRegistrar",
+                    "TheRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("*.example.tld");
+    assertThat(loadRegistrar("NewRegistrar").getAllowedEppClientCertificateHostnames())
+        .containsExactly("epp.example.tld");
+    assertThat(loadRegistrar("TheRegistrar").getAllowedEppClientCertificateHostnames()).isEmpty();
+  }
+
+  @Test
+  void testFailure_invalidRevokedCertHash() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--revoked_cert_hashes=" + SAMPLE_CERT3_HASH + "=", "--force", "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("Invalid base64 SHA-256 certificate hash");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testFailure_revokedCertHashesAndAddRevokedCertHashes() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--revoked_cert_hashes=" + SAMPLE_CERT2_HASH,
+                    "--add_revoked_cert_hashes=" + SAMPLE_CERT3_HASH,
+                    "--force",
+                    "NewRegistrar"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("Can't specify both --revoked_cert_hashes and --add_revoked_cert_hashes");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testFailure_emptyRevokedCertHashesAndAddRevokedCertHashes() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--revoked_cert_hashes=",
+                    "--add_revoked_cert_hashes=" + SAMPLE_CERT3_HASH,
+                    "--force",
+                    "NewRegistrar"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("Can't specify both --revoked_cert_hashes and --add_revoked_cert_hashes");
+  }
+
+  @Test
+  void testFailure_addRevokedCertHashes_empty() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> runCommand("--add_revoked_cert_hashes=", "--force", "NewRegistrar"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("--add_revoked_cert_hashes must specify at least one certificate hash");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+  }
+
+  @Test
+  void testFailure_addRevokedCertHashes_whitespaceAndCommas() {
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () -> runCommand("--add_revoked_cert_hashes= , ", "--force", "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--add_revoked_cert_hashes");
+  }
+
+  @Test
+  void testFailure_addRevokedCertHashes_trailingCommaRejected() {
+    ParameterException thrown =
+        assertThrows(
+            ParameterException.class,
+            () ->
+                runCommand(
+                    "--add_revoked_cert_hashes=" + SAMPLE_CERT2_HASH + ",",
+                    "--force",
+                    "NewRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("--add_revoked_cert_hashes");
+  }
+
+  @Test
+  void testFailure_addRevokedCertHashes_invalidHashAbortsAllRegistrars() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--add_revoked_cert_hashes=not-a-valid-hash",
+                    "--force",
+                    "NewRegistrar",
+                    "TheRegistrar"));
+    assertThat(thrown).hasMessageThat().contains("Invalid base64 SHA-256 certificate hash");
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactly(SAMPLE_CERT_HASH);
+    assertThat(loadRegistrar("TheRegistrar").getRevokedClientCertificateHashes()).isEmpty();
+  }
+
+  @Test
+  void testFailure_addRevokedCertHashes_exceedsMaxCombinedLimit() {
+    int max = Registrar.MAX_REVOKED_CLIENT_CERTIFICATE_HASHES;
+    ImmutableList<String> existing = generateHashes(0, max - 1);
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setRevokedClientCertificateHashes(existing)
+            .build());
+    // Pass TheRegistrar first so its change is staged before NewRegistrar fails the max limit,
+    // verifying the entire multi-registrar update aborts without persisting earlier registrars.
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--add_revoked_cert_hashes=" + String.join(",", generateHashes(max - 1, 2)),
+                    "--force",
+                    "TheRegistrar",
+                    "NewRegistrar"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .contains(String.format("At most %d revoked client certificates may be configured", max));
+    assertThat(loadRegistrar("TheRegistrar").getRevokedClientCertificateHashes()).isEmpty();
+    assertThat(loadRegistrar("NewRegistrar").getRevokedClientCertificateHashes())
+        .containsExactlyElementsIn(existing);
+  }
+
+  private void persistNewRegistrarWithAllCertFields() {
+    persistResource(
+        loadRegistrar("NewRegistrar")
+            .asBuilder()
+            .setClientCertificate(SAMPLE_CERT3, NOW)
+            .setAllowedEppClientCertificateHostnames(ImmutableList.of("old.example.tld"))
+            .setRevokedClientCertificateHashes(ImmutableList.of(SAMPLE_CERT_HASH))
+            .build());
+  }
+
+  private static ImmutableList<String> generateHashes(int startIndex, int count) {
+    checkArgument(
+        startIndex >= 0 && startIndex + count <= 26,
+        "generateHashes supports at most 26 distinct uppercase base64 prefixes");
+    return IntStream.range(startIndex, startIndex + count)
+        .mapToObj(i -> (char) ('A' + i) + SAMPLE_CERT_HASH.substring(1))
+        .collect(toImmutableList());
   }
 
   private void persistRdapAbuseContact() {
