@@ -37,6 +37,7 @@ import static google.registry.flows.domain.DomainFlowUtils.verifyClientUpdateNot
 import static google.registry.flows.domain.DomainFlowUtils.verifyNotInPendingDelete;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_UPDATE;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -81,6 +82,7 @@ import google.registry.model.eppoutput.EppResponse;
 import google.registry.model.poll.PendingActionNotificationResponse.DomainPendingActionNotificationResponse;
 import google.registry.model.poll.PollMessage;
 import google.registry.model.reporting.IcannReportingTypes.ActivityReportField;
+import google.registry.model.tld.RegistryLockDao;
 import google.registry.model.tld.Tld;
 import jakarta.inject.Inject;
 import java.time.Instant;
@@ -200,6 +202,12 @@ public final class DomainUpdateFlow implements MutatingFlow {
                         .build())
                 .build());
     persistEntityChanges(entityChanges);
+    if (isSuperuser
+        && !Sets.intersection(command.getInnerRemove().getStatusValues(), REGISTRY_LOCK_STATUSES)
+            .isEmpty()
+        && Sets.intersection(newDomain.getStatusValues(), REGISTRY_LOCK_STATUSES).isEmpty()) {
+      RegistryLockDao.closeOpenLocksForRepoId(newDomain.getRepoId(), now);
+    }
     return responseBuilder.build();
   }
 

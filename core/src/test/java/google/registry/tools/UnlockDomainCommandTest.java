@@ -16,6 +16,7 @@ package google.registry.tools;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
+import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
@@ -129,8 +130,47 @@ class UnlockDomainCommandTest extends CommandTestCase<UnlockDomainCommand> {
   void testSuccess_defaultsToAdminRegistrar_ifUnspecified() throws Exception {
     Domain domain = persistLockedDomain("example.tld", "TheRegistrar");
     runCommandForced("example.tld");
+    assertThat(command.clientId).isEqualTo("adminreg");
+    assertThat(reloadResource(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+    RegistryLock unlocked = getMostRecentRegistryLockByRepoId(domain.getRepoId()).get();
+    assertThat(unlocked.getUnlockCompletionTime()).isPresent();
+    assertThat(unlocked.getRegistrarId()).isEqualTo("TheRegistrar");
+  }
+
+  @Test
+  void testSuccess_defaultsToAdminRegistrar_noExistingLock() throws Exception {
+    Domain domain =
+        persistResource(
+            DatabaseHelper.newDomain("example.tld")
+                .asBuilder()
+                .addStatusValues(REGISTRY_LOCK_STATUSES)
+                .build());
+    runCommandForced("example.tld");
+    assertThat(reloadResource(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
     assertThat(getMostRecentRegistryLockByRepoId(domain.getRepoId()).get().getRegistrarId())
         .isEqualTo("adminreg");
+  }
+
+  @Test
+  void testFailure_registrarClient_rejectsServerHold() throws Exception {
+    Domain domain = persistLockedDomain("example.tld", "TheRegistrar");
+    persistResource(domain.asBuilder().addStatusValue(SERVER_HOLD).build());
+    runCommandForced("--client=TheRegistrar", "example.tld");
+    assertInStdout(
+        "Failed domains:\n"
+            + "[example.tld (Domain example.tld cannot be unlocked while server statuses are"
+            + " present)]");
+    assertThat(reloadResource(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testSuccess_adminClient_allowsServerHold() throws Exception {
+    Domain domain = persistLockedDomain("example.tld", "TheRegistrar");
+    persistResource(domain.asBuilder().addStatusValue(SERVER_HOLD).build());
+    runCommandForced("example.tld");
+    assertThat(reloadResource(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+    assertThat(reloadResource(domain).getStatusValues()).contains(SERVER_HOLD);
   }
 
   @Test

@@ -14,6 +14,7 @@
 
 package google.registry.model.tld;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
@@ -29,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import google.registry.model.EntityTestCase;
 import google.registry.model.domain.RegistryLock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
@@ -221,13 +223,242 @@ public final class RegistryLockDaoTest extends EntityTestCase {
         .isFalse();
   }
 
+  @Test
+  void testLoad_verifiedUnlock_ignoresClosedUnverifiedLock() {
+    RegistryLock verifiedUnlock =
+        saveRegistryLock(
+            createLock()
+                .asBuilder()
+                .setLockCompletionTime(fakeClock.now())
+                .setUnlockRequestTime(fakeClock.now())
+                .setUnlockCompletionTime(fakeClock.now())
+                .build());
+    fakeClock.advanceOneMilli();
+    saveRegistryLock(
+        createLock("987654321ABCDEFGHJKLMNPQRSTUVWXY")
+            .setUnlockCompletionTime(fakeClock.now())
+            .build());
+
+    Optional<RegistryLock> mostRecent =
+        getMostRecentUnlockedRegistryLockByRepoId(verifiedUnlock.getRepoId());
+    assertThat(mostRecent).isPresent();
+    assertThat(mostRecent.get().getRevisionId()).isEqualTo(verifiedUnlock.getRevisionId());
+  }
+
+  @Test
+  void testLoad_verifiedUnlock_onlyClosedUnverifiedLock_empty() {
+    saveRegistryLock(createLock().asBuilder().setUnlockCompletionTime(fakeClock.now()).build());
+    assertThat(getMostRecentUnlockedRegistryLockByRepoId("repoId")).isEmpty();
+  }
+
+  @Test
+  void testGetUnrelockedVerifiedUnlocksByRepoId_filtersAndOrdersCorrectly() {
+    Instant earlier = fakeClock.now();
+    RegistryLock olderUnrelocked =
+        saveRegistryLock(
+            createLock()
+                .asBuilder()
+                .setLockCompletionTime(earlier)
+                .setUnlockRequestTime(earlier)
+                .setUnlockCompletionTime(earlier)
+                .build());
+    RegistryLock relockTarget =
+        saveRegistryLock(
+            createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY").setLockCompletionTime(earlier).build());
+    saveRegistryLock(
+        createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY")
+            .setLockCompletionTime(earlier)
+            .setUnlockCompletionTime(earlier)
+            .setRelock(relockTarget)
+            .build());
+    saveRegistryLock(
+        createLock("444444444ABCDEFGHJKLMNPQRSTUVWXY").setUnlockCompletionTime(earlier).build());
+    RegistryLock newerUnrelocked =
+        saveRegistryLock(
+            createLock("555555555ABCDEFGHJKLMNPQRSTUVWXY")
+                .setLockCompletionTime(earlier)
+                .setUnlockCompletionTime(earlier)
+                .build());
+    saveRegistryLock(
+        createLock("666666666ABCDEFGHJKLMNPQRSTUVWXY")
+            .setRepoId("otherRepoId")
+            .setDomainName("other.test")
+            .setLockCompletionTime(earlier)
+            .setUnlockCompletionTime(earlier)
+            .build());
+
+    assertThat(
+            tm()
+                .transact(() -> RegistryLockDao.getUnrelockedVerifiedUnlocksByRepoId("repoId"))
+                .stream()
+                .map(RegistryLock::getRevisionId)
+                .collect(toImmutableList()))
+        .containsExactly(newerUnrelocked.getRevisionId(), olderUnrelocked.getRevisionId())
+        .inOrder();
+  }
+
+  @Test
+  void testHasVerifiedSuperuserLockAfterRevision() {
+    Instant earlier = fakeClock.now();
+    RegistryLock baseLock =
+        saveRegistryLock(
+            createLock()
+                .asBuilder()
+                .setLockCompletionTime(earlier)
+                .setUnlockCompletionTime(earlier)
+                .build());
+    saveRegistryLock(
+        createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(false)
+            .setRegistryLockEmail("user@example.com")
+            .setLockCompletionTime(earlier)
+            .build());
+    saveRegistryLock(createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY").isSuperuser(true).build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasVerifiedSuperuserLockAfterRevision(
+                            "repoId", baseLock.getRevisionId())))
+        .isFalse();
+
+    RegistryLock newerUnlockedSuperuser =
+        saveRegistryLock(
+            createLock("444444444ABCDEFGHJKLMNPQRSTUVWXY")
+                .isSuperuser(true)
+                .setLockCompletionTime(earlier)
+                .setUnlockCompletionTime(earlier)
+                .build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasVerifiedSuperuserLockAfterRevision(
+                            "repoId", baseLock.getRevisionId())))
+        .isTrue();
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasVerifiedSuperuserLockAfterRevision(
+                            "repoId", newerUnlockedSuperuser.getRevisionId())))
+        .isFalse();
+  }
+
+  @Test
+  void testHasSupersedingLock_ignoresExpiredRequests() {
+    Instant start = fakeClock.now();
+    RegistryLock baseLock =
+        saveRegistryLock(createLock().asBuilder().setLockCompletionTime(start).build());
+    saveRegistryLock(createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY").isSuperuser(true).build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasSupersedingLock(
+                            "repoId", baseLock.getRevisionId(), fakeClock.now())))
+        .isTrue();
+
+    // Once the newer pending lock expires (>= 1h), it no longer supersedes baseLock.
+    fakeClock.advanceBy(Duration.ofHours(2));
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasSupersedingLock(
+                            "repoId", baseLock.getRevisionId(), fakeClock.now())))
+        .isFalse();
+
+    // A newer verified lock (even after unlock) permanently supersedes baseLock.
+    saveRegistryLock(
+        createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY")
+            .setLockCompletionTime(fakeClock.now())
+            .setUnlockCompletionTime(fakeClock.now())
+            .build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasSupersedingLock(
+                            "repoId", baseLock.getRevisionId(), fakeClock.now())))
+        .isTrue();
+  }
+
+  @Test
+  void testCloseOpenLocksForRepoId_closesVerifiedAndDeletesUnverifiedForRepoOnly() {
+    Instant earlier = fakeClock.now();
+    RegistryLock openVerified =
+        saveRegistryLock(
+            createLock()
+                .asBuilder()
+                .setLockCompletionTime(earlier)
+                .setUnlockRequestTime(earlier)
+                .setRelockDuration(Duration.ofHours(6))
+                .build());
+    RegistryLock openUnverified =
+        saveRegistryLock(
+            createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+                .isSuperuser(false)
+                .setRegistryLockEmail("user@example.com")
+                .build());
+    RegistryLock alreadyClosed =
+        saveRegistryLock(
+            createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY")
+                .setLockCompletionTime(earlier)
+                .setUnlockCompletionTime(earlier)
+                .build());
+    RegistryLock otherRepoLock =
+        saveRegistryLock(
+            createLock("444444444ABCDEFGHJKLMNPQRSTUVWXY")
+                .setRepoId("otherRepoId")
+                .setDomainName("other.test")
+                .setLockCompletionTime(earlier)
+                .build());
+
+    fakeClock.advanceOneMilli();
+    Instant closeTime = fakeClock.now();
+    tm().transact(() -> RegistryLockDao.closeOpenLocksForRepoId("repoId", closeTime));
+
+    RegistryLock closedVerified = getRegistryLockByRevisionId(openVerified.getRevisionId()).get();
+    assertThat(closedVerified.getUnlockCompletionTime()).hasValue(closeTime);
+    assertThat(closedVerified.getUnlockRequestTime()).isEmpty();
+    assertThat(closedVerified.getRelockDuration()).isEmpty();
+    assertThat(getRegistryLockByRevisionId(openUnverified.getRevisionId())).isEmpty();
+    assertThat(unlockTimeOf(alreadyClosed)).hasValue(earlier);
+    assertThat(unlockTimeOf(otherRepoLock)).isEmpty();
+  }
+
+  @Test
+  void testCloseOpenLocksForRepoIdExcluding_closesAndLinksRelockExceptExcluded() {
+    RegistryLock olderLock =
+        saveRegistryLock(createLock().asBuilder().setLockCompletionTime(fakeClock.now()).build());
+    RegistryLock excludedLock =
+        saveRegistryLock(
+            createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+                .setLockCompletionTime(fakeClock.now())
+                .build());
+
+    fakeClock.advanceOneMilli();
+    Instant closeTime = fakeClock.now();
+    tm().transact(
+            () ->
+                RegistryLockDao.closeOpenLocksForRepoIdExcluding(
+                    "repoId", excludedLock.getRevisionId(), closeTime, excludedLock));
+
+    RegistryLock reloadedOlder = getRegistryLockByRevisionId(olderLock.getRevisionId()).get();
+    assertThat(reloadedOlder.getUnlockCompletionTime()).hasValue(closeTime);
+    assertThat(reloadedOlder.getRelock().getRevisionId()).isEqualTo(excludedLock.getRevisionId());
+    assertThat(unlockTimeOf(excludedLock)).isEmpty();
+  }
+
+  private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
+    return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
+  }
+
   private RegistryLock createLock() {
+    return createLock("123456789ABCDEFGHJKLMNPQRSTUVWXY").build();
+  }
+
+  private RegistryLock.Builder createLock(String verificationCode) {
     return new RegistryLock.Builder()
         .setRepoId("repoId")
         .setDomainName("example.test")
         .setRegistrarId("TheRegistrar")
-        .setVerificationCode("123456789ABCDEFGHJKLMNPQRSTUVWXY")
-        .isSuperuser(true)
-        .build();
+        .setVerificationCode(verificationCode)
+        .isSuperuser(true);
   }
 }

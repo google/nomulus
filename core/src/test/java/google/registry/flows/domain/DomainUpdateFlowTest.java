@@ -50,6 +50,9 @@ import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DomainSubject.assertAboutDomains;
 import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptions;
 import static google.registry.testing.HistoryEntrySubject.assertAboutHistoryEntries;
+import static google.registry.testing.SqlHelper.getRegistryLockByRevisionId;
+import static google.registry.testing.SqlHelper.saveRegistryLock;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.minusDays;
 import static google.registry.util.DateTimeUtils.plusDays;
@@ -97,8 +100,10 @@ import google.registry.model.billing.BillingEvent;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.DomainAuthInfo;
 import google.registry.model.domain.DomainHistory;
+import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.secdns.DomainDsData;
 import google.registry.model.eppcommon.AuthInfo.PasswordAuth;
+import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.eppcommon.Trid;
 import google.registry.model.host.Host;
 import google.registry.model.poll.PendingActionNotificationResponse.DomainPendingActionNotificationResponse;
@@ -108,9 +113,13 @@ import google.registry.persistence.VKey;
 import google.registry.testing.DatabaseHelper;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Unit tests for {@link DomainUpdateFlow}. */
 class DomainUpdateFlowTest extends ResourceFlowTestCase<DomainUpdateFlow, Domain> {
@@ -1562,5 +1571,80 @@ class DomainUpdateFlowTest extends ResourceFlowTestCase<DomainUpdateFlow, Domain
             .build());
     runFlowAsSuperuser();
     assertNoDnsRequests();
+  }
+
+  @Test
+  void testSuccess_superuserRemovingAllLockStatuses_closesOpenLocks() throws Exception {
+    setEppInput(
+        "domain_update_status_change.xml",
+        ImmutableMap.of("STATUS_ADD", "clientHold", "STATUS_REM", "serverTransferProhibited"));
+    persistReferencedEntities();
+    Domain domain =
+        persistResource(
+            persistDomain()
+                .asBuilder()
+                .setStatusValues(ImmutableSet.of(SERVER_TRANSFER_PROHIBITED))
+                .build());
+    RegistryLock verifiedLock = saveOpenLock(domain, "123456789ABCDEFGHJKLMNPQRSTUVWXY", true);
+    RegistryLock pendingLock = saveOpenLock(domain, "987654321ABCDEFGHJKLMNPQRSTUVWXY", false);
+    clock.advanceOneMilli();
+
+    runFlowAsSuperuser();
+
+    Instant updateTime = reloadResourceByForeignKey().getLastEppUpdateTime();
+    assertThat(unlockTimeOf(verifiedLock)).hasValue(updateTime);
+    assertThat(getRegistryLockByRevisionId(pendingLock.getRevisionId())).isEmpty();
+  }
+
+  @ParameterizedTest
+  @MethodSource("providePreservedOpenLockCases")
+  void testSuccess_superuserUpdateLeavingLockStatuses_preservesOpenLocks(
+      String eppXml, ImmutableSet<StatusValue> initialStatuses, StatusValue expectedStatus)
+      throws Exception {
+    setEppInput(eppXml);
+    persistReferencedEntities();
+    Domain domain =
+        persistResource(persistDomain().asBuilder().setStatusValues(initialStatuses).build());
+    RegistryLock openLock = saveOpenLock(domain, "123456789ABCDEFGHJKLMNPQRSTUVWXY", true);
+    clock.advanceOneMilli();
+
+    runFlowAsSuperuser();
+
+    assertAboutDomains().that(reloadResourceByForeignKey()).hasStatusValue(expectedStatus);
+    assertThat(unlockTimeOf(openLock)).isEmpty();
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<Arguments> providePreservedOpenLockCases() {
+    return Stream.of(
+        Arguments.of(
+            "domain_update_remove_server_statuses.xml",
+            ImmutableSet.of(
+                SERVER_DELETE_PROHIBITED,
+                SERVER_TRANSFER_PROHIBITED,
+                SERVER_UPDATE_PROHIBITED,
+                CLIENT_RENEW_PROHIBITED,
+                SERVER_HOLD),
+            SERVER_DELETE_PROHIBITED),
+        Arguments.of("domain_update_prohibited_status.xml", REGISTRY_LOCK_STATUSES, SERVER_HOLD));
+  }
+
+  private static RegistryLock saveOpenLock(
+      Domain domain, String verificationCode, boolean verified) {
+    RegistryLock.Builder builder =
+        new RegistryLock.Builder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName(domain.getDomainName())
+            .setRegistrarId("TheRegistrar")
+            .setRegistryLockEmail("user@theregistrar.com")
+            .setVerificationCode(verificationCode);
+    if (verified) {
+      builder.setLockCompletionTime(START_INSTANT);
+    }
+    return saveRegistryLock(builder.build());
+  }
+
+  private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
+    return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
   }
 }
