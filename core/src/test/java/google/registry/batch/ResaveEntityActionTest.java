@@ -25,7 +25,11 @@ import static google.registry.testing.DatabaseHelper.newDomain;
 import static google.registry.testing.DatabaseHelper.persistDomainWithDependentResources;
 import static google.registry.testing.DatabaseHelper.persistDomainWithPendingTransfer;
 import static google.registry.testing.DatabaseHelper.persistResource;
+import static google.registry.testing.SqlHelper.getRegistryLockByRevisionId;
+import static google.registry.testing.SqlHelper.saveRegistryLock;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.DateTimeUtils.plusDays;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -38,10 +42,12 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.GracePeriod;
+import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.rgp.GracePeriodStatus;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
+import google.registry.request.HttpException.ServiceUnavailableException;
 import google.registry.request.Response;
 import google.registry.testing.CloudTasksHelper;
 import google.registry.testing.CloudTasksHelper.TaskMatcher;
@@ -148,6 +154,107 @@ public class ResaveEntityActionTest {
     Domain resavedDomain = loadByEntity(domain);
     assertThat(resavedDomain.getCurrentSponsorRegistrarId()).isEqualTo("NewRegistrar");
     verify(response).setPayload("Entity re-saved.");
+  }
+
+  @Test
+  void test_domainPendingDeletion_closesVerifiedLocksOnlyAtFinalPurge() {
+    Domain domain =
+        persistResource(
+            persistPendingDeleteDomain("domain.tld", DAY_30, DAY_35)
+                .asBuilder()
+                .addStatusValues(REGISTRY_LOCK_STATUSES)
+                .build());
+    RegistryLock verifiedLock =
+        saveRegistryLock(
+            new RegistryLock.Builder()
+                .setRepoId(domain.getRepoId())
+                .setDomainName(domain.getDomainName())
+                .setRegistrarId("TheRegistrar")
+                .setRegistryLockEmail("user@theregistrar.com")
+                .setVerificationCode("code1")
+                .setLockCompletionTime(DAY_0)
+                .build());
+
+    clock.setTo(DAY_30);
+    runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35));
+    assertThat(
+            getRegistryLockByRevisionId(verifiedLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .isEmpty();
+    assertResaveTaskEnqueued(domain, DAY_30, DAY_35);
+
+    clock.setTo(DAY_35);
+    runAction(domain.createVKey().stringify(), DAY_30, ImmutableSortedSet.of());
+    assertThat(
+            getRegistryLockByRevisionId(verifiedLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .hasValue(DAY_35);
+  }
+
+  @Test
+  void test_domainPendingDeletion_earlyFinalPurgeThrows503_restoredDomainPreservesLock() {
+    Domain domain =
+        persistResource(
+            persistPendingDeleteDomain("early.tld", DAY_30, DAY_35)
+                .asBuilder()
+                .addStatusValues(REGISTRY_LOCK_STATUSES)
+                .build());
+    RegistryLock verifiedLock =
+        saveRegistryLock(
+            new RegistryLock.Builder()
+                .setRepoId(domain.getRepoId())
+                .setDomainName(domain.getDomainName())
+                .setRegistrarId("TheRegistrar")
+                .setRegistryLockEmail("user@theregistrar.com")
+                .setVerificationCode("code1")
+                .setLockCompletionTime(DAY_0)
+                .build());
+
+    // A finite deletionTime outside the 5-minute skew window succeeds without 503 or closing locks.
+    clock.setTo(DAY_35.minus(Duration.ofMinutes(6)));
+    runAction(domain.createVKey().stringify(), DAY_30, ImmutableSortedSet.of());
+    assertThat(
+            getRegistryLockByRevisionId(verifiedLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .isEmpty();
+    cloudTasksHelper.assertNoTasksEnqueued(QUEUE_ASYNC_ACTIONS);
+
+    // Early dispatch within skew window throws 503 so Cloud Tasks retries once now >= deletionTime.
+    clock.setTo(DAY_35.minusMillis(50));
+    assertThrows(
+        ServiceUnavailableException.class,
+        () -> runAction(domain.createVKey().stringify(), DAY_30, ImmutableSortedSet.of()));
+    assertThat(
+            getRegistryLockByRevisionId(verifiedLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .isEmpty();
+    cloudTasksHelper.assertNoTasksEnqueued(QUEUE_ASYNC_ACTIONS);
+
+    // If the domain was restored before day 35, the stale task succeeds without closing the lock.
+    Domain restored =
+        persistResource(
+            newDomain("restored.tld").asBuilder().addStatusValues(REGISTRY_LOCK_STATUSES).build());
+    RegistryLock restoredLock =
+        saveRegistryLock(
+            new RegistryLock.Builder()
+                .setRepoId(restored.getRepoId())
+                .setDomainName(restored.getDomainName())
+                .setRegistrarId("TheRegistrar")
+                .setRegistryLockEmail("user@theregistrar.com")
+                .setVerificationCode("code2")
+                .setLockCompletionTime(DAY_0)
+                .build());
+    clock.setTo(DAY_35);
+    runAction(restored.createVKey().stringify(), DAY_30, ImmutableSortedSet.of());
+    assertThat(
+            getRegistryLockByRevisionId(restoredLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .isEmpty();
   }
 
   @Test

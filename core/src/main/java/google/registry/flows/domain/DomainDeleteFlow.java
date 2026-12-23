@@ -16,6 +16,7 @@ package google.registry.flows.domain;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Strings.isNullOrEmpty;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.dns.DnsUtils.requestDomainDnsRefresh;
 import static google.registry.flows.FlowUtils.DELETE_PROHIBITED_STATUSES;
 import static google.registry.flows.FlowUtils.createHistoryEntryId;
@@ -95,6 +96,7 @@ import google.registry.model.reporting.DomainTransactionRecord;
 import google.registry.model.reporting.DomainTransactionRecord.TransactionReportField;
 import google.registry.model.reporting.HistoryEntry.HistoryEntryId;
 import google.registry.model.reporting.IcannReportingTypes.ActivityReportField;
+import google.registry.model.tld.RegistryLockDao;
 import google.registry.model.tld.Tld;
 import google.registry.model.tld.Tld.TldType;
 import google.registry.model.transfer.TransferStatus;
@@ -191,9 +193,17 @@ public final class DomainDeleteFlow implements MutatingFlow, SqlStatementLogging
       Instant redemptionTime = now.plus(redemptionGracePeriodLength);
       asyncTaskEnqueuer.enqueueAsyncResave(
           existingDomain.createVKey(), now, ImmutableSortedSet.of(redemptionTime, deletionTime));
+      ImmutableSet<StatusValue> pendingDeleteStatuses =
+          ImmutableSet.<StatusValue>builder()
+              .add(StatusValue.PENDING_DELETE)
+              .addAll(
+                  existingDomain.getStatusValues().stream()
+                      .filter(StatusValue::isServerSettable)
+                      .collect(toImmutableSet()))
+              .build();
       builder
           .setDeletionTime(deletionTime)
-          .setStatusValues(ImmutableSet.of(StatusValue.PENDING_DELETE))
+          .setStatusValues(pendingDeleteStatuses)
           // Clear out all old grace periods and add REDEMPTION, which does not include a key to a
           // billing event because there isn't one for a domain delete.
           .setGracePeriods(
@@ -296,6 +306,11 @@ public final class DomainDeleteFlow implements MutatingFlow, SqlStatementLogging
                     getResponseExtensions(billingRecurrence, existingDomain, now))
                 .build());
     persistEntityChanges(entityChanges);
+    if (newDomain.getDeletionTime().isAfter(now)) {
+      RegistryLockDao.clearPendingLockActionsForRepoId(existingDomain.getRepoId());
+    } else {
+      RegistryLockDao.closeOpenLocksForRepoId(existingDomain.getRepoId(), now);
+    }
     return responseBuilder
         .setResultFromCode(responseData.resultCode())
         .setExtensions(responseData.responseExtensions())

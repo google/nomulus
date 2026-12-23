@@ -23,15 +23,20 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.flogger.FluentLogger;
 import google.registry.model.EppResource;
+import google.registry.model.domain.Domain;
+import google.registry.model.tld.RegistryLockDao;
 import google.registry.persistence.VKey;
 import google.registry.request.Action;
 import google.registry.request.Action.Method;
+import google.registry.request.HttpException.ServiceUnavailableException;
 import google.registry.request.Parameter;
 import google.registry.request.Response;
 import google.registry.request.auth.Auth;
 import jakarta.inject.Inject;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * An action that re-saves a given entity, typically after a certain amount of time has passed.
@@ -47,6 +52,8 @@ public class ResaveEntityAction implements Runnable {
 
   public static final String PATH = "/_dr/task/resaveEntity";
 
+  // Tolerates Cloud Tasks/pod clock skew without looping stale tasks on restore-and-redelete.
+  private static final Duration FINAL_PURGE_SKEW_WINDOW = Duration.ofMinutes(5);
   private static final FluentLogger logger = FluentLogger.forEnclosingClass();
 
   private final String resourceKey;
@@ -74,9 +81,11 @@ public class ResaveEntityAction implements Runnable {
     logger.atInfo().log(
         "Re-saving entity %s which was enqueued at %s.", resourceKey, requestedTime);
     VKey<EppResource> entityKey = VKey.createEppVKeyFromString(resourceKey);
+    AtomicBoolean retryForPendingPurge = new AtomicBoolean(false);
     Optional<Instant> resavedAt =
         tm().transact(
                 () -> {
+                  retryForPendingPurge.set(false);
                   Optional<EppResource> entity = tm().loadByKeyIfPresent(entityKey);
                   if (entity.isEmpty()) {
                     logger.atSevere().log(
@@ -86,9 +95,24 @@ public class ResaveEntityAction implements Runnable {
                     return Optional.empty();
                   }
                   Instant now = tm().getTxTime();
-                  tm().put(entity.get().cloneProjectedAtTime(now));
+                  EppResource projected = entity.get().cloneProjectedAtTime(now);
+                  if (projected instanceof Domain projectedDomain) {
+                    Instant deletionTime = projectedDomain.getDeletionTime();
+                    if (!deletionTime.isAfter(now)) {
+                      RegistryLockDao.closeOpenLocksForRepoId(projectedDomain.getRepoId(), now);
+                    } else if (resaveTimes.tailSet(now, false).isEmpty()
+                        && !deletionTime.isAfter(now.plus(FINAL_PURGE_SKEW_WINDOW))) {
+                      retryForPendingPurge.set(true);
+                      return Optional.empty();
+                    }
+                  }
+                  tm().put(projected);
                   return Optional.of(now);
                 });
+    if (retryForPendingPurge.get()) {
+      throw new ServiceUnavailableException(
+          String.format("Domain %s has not reached deletionTime yet; retrying.", resourceKey));
+    }
     resavedAt.ifPresent(
         now -> {
           ImmutableSortedSet<Instant> remainingResaveTimes = resaveTimes.tailSet(now, false);
