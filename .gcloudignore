@@ -2,8 +2,10 @@ python/
 node_modules/
 **/build/
 **/out/
+**/__pycache__/
 .*/
 repos/**
 **/.idea/
+*.pyc
 *.jar
 !/gradle/wrapper/**/*.jar
