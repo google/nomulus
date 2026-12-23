@@ -19,7 +19,9 @@ import static google.registry.persistence.transaction.TransactionManagerFactory.
 
 import com.google.common.collect.ImmutableList;
 import google.registry.model.domain.RegistryLock;
+import java.time.Instant;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /** Data access object for {@link RegistryLock}. */
 public final class RegistryLockDao {
@@ -102,12 +104,135 @@ public final class RegistryLockDao {
     tm().assertInTransaction();
     return tm().query(
             "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
-                + " lock.unlockCompletionTime IS NOT NULL ORDER BY lock.revisionId DESC",
+                + " lock.lockCompletionTime IS NOT NULL AND lock.unlockCompletionTime IS NOT NULL"
+                + " ORDER BY lock.revisionId DESC",
             RegistryLock.class)
         .setParameter("repoId", repoId)
         .setMaxResults(1)
         .getResultStream()
         .findFirst();
+  }
+
+  /**
+   * Returns all verified unlocks for the given domain repo ID that do not yet have a {@code relock}
+   * recorded, ordered from newest to oldest revision.
+   */
+  public static ImmutableList<RegistryLock> getUnrelockedVerifiedUnlocksByRepoId(String repoId) {
+    tm().assertInTransaction();
+    return ImmutableList.copyOf(
+        tm().query(
+                "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
+                    + " lock.lockCompletionTime IS NOT NULL AND lock.unlockCompletionTime IS NOT"
+                    + " NULL AND lock.relock IS NULL ORDER BY lock.revisionId DESC",
+                RegistryLock.class)
+            .setParameter("repoId", repoId)
+            .getResultList());
+  }
+
+  /**
+   * Returns true if any verified superuser {@link RegistryLock} exists for {@code repoId} with a
+   * revision ID strictly greater than {@code revisionId}.
+   */
+  public static boolean hasVerifiedSuperuserLockAfterRevision(String repoId, long revisionId) {
+    tm().assertInTransaction();
+    return tm().query(
+                "SELECT COUNT(*) FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
+                    + " lock.lockCompletionTime IS NOT NULL AND lock.isSuperuser = true AND"
+                    + " lock.revisionId > :revisionId",
+                Long.class)
+            .setParameter("repoId", repoId)
+            .setParameter("revisionId", revisionId)
+            .getSingleResult()
+        > 0;
+  }
+
+  /**
+   * Returns true if any {@link RegistryLock} for {@code repoId} with a revision ID strictly greater
+   * than {@code revisionId} has completed locking or is still an unexpired open lock request.
+   */
+  public static boolean hasSupersedingLock(String repoId, long revisionId, Instant now) {
+    tm().assertInTransaction();
+    return tm()
+        .query(
+            "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId"
+                + " AND lock.revisionId > :revisionId",
+            RegistryLock.class)
+        .setParameter("repoId", repoId)
+        .setParameter("revisionId", revisionId)
+        .getResultList()
+        .stream()
+        .anyMatch(
+            newerLock ->
+                newerLock.getLockCompletionTime().isPresent()
+                    || (newerLock.getUnlockCompletionTime().isEmpty()
+                        && !newerLock.isLockRequestExpired(now)));
+  }
+
+  /**
+   * Closes all open {@link RegistryLock} rows (those with a null {@code unlockCompletionTime}) for
+   * the given domain repo ID. Verified locks are closed at {@code now} with any pending unlock
+   * metadata cleared, and unverified pending lock requests are deleted.
+   */
+  public static void closeOpenLocksForRepoId(String repoId, Instant now) {
+    closeOpenLocksForRepoId(repoId, Optional.empty(), now, /* relock= */ null);
+  }
+
+  /**
+   * Closes all open {@link RegistryLock} rows for the given domain repo ID except the row with
+   * {@code excludedRevisionId}, recording {@code relock} on closed verified locks when privilege
+   * allows.
+   */
+  public static void closeOpenLocksForRepoIdExcluding(
+      String repoId, long excludedRevisionId, Instant now, @Nullable RegistryLock relock) {
+    closeOpenLocksForRepoId(repoId, Optional.of(excludedRevisionId), now, relock);
+  }
+
+  private static void closeOpenLocksForRepoId(
+      String repoId,
+      Optional<Long> excludedRevisionId,
+      Instant now,
+      @Nullable RegistryLock relock) {
+    tm().assertInTransaction();
+    checkNotNull(repoId, "Null repo ID");
+    checkNotNull(now, "Null close time");
+    for (RegistryLock lock : getOpenLocksByRepoId(repoId, excludedRevisionId)) {
+      if (lock.getLockCompletionTime().isEmpty()) {
+        tm().delete(lock);
+      } else {
+        RegistryLock.Builder builder =
+            lock.asBuilder()
+                .setUnlockCompletionTime(now)
+                .setUnlockRequestTime(null)
+                .setRelockDuration(null);
+        if (relock != null && (relock.isSuperuser() || !lock.isSuperuser())) {
+          builder.setRelock(relock);
+        }
+        save(builder.build());
+      }
+    }
+  }
+
+  private static ImmutableList<RegistryLock> getOpenLocksByRepoId(
+      String repoId, Optional<Long> excludedRevisionId) {
+    tm().assertInTransaction();
+    if (excludedRevisionId.isPresent()) {
+      return ImmutableList.copyOf(
+          tm().query(
+                  "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId"
+                      + " AND lock.unlockCompletionTime IS NULL"
+                      + " AND lock.revisionId != :excludedRevisionId",
+                  RegistryLock.class)
+              .setParameter("repoId", repoId)
+              .setParameter("excludedRevisionId", excludedRevisionId.get())
+              .getResultList());
+    }
+    return ImmutableList.copyOf(
+        tm().query(
+                "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId"
+                    + " AND lock.unlockCompletionTime IS NULL",
+                RegistryLock.class)
+            .setParameter("repoId", repoId)
+            .getResultList());
   }
 
   public static RegistryLock save(RegistryLock registryLock) {

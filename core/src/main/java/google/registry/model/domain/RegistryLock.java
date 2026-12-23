@@ -36,7 +36,7 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.JoinColumn;
-import jakarta.persistence.OneToOne;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import java.time.Duration;
 import java.time.Instant;
@@ -152,7 +152,7 @@ public final class RegistryLock extends UpdateAutoTimestampEntity implements Bui
 
   /** The lock that undoes this lock, if this lock has been unlocked and the domain locked again. */
   // TODO(b/176498743): Lazy loading on scalar field not supported by default. See bug for details.
-  @OneToOne(fetch = FetchType.LAZY)
+  @ManyToOne(fetch = FetchType.LAZY)
   @JoinColumn(name = "relockRevisionId", referencedColumnName = "revisionId")
   private RegistryLock relock;
 
