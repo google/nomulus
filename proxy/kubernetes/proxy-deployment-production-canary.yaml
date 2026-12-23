@@ -53,7 +53,11 @@ spec:
               fieldPath: metadata.namespace
         - name: CONTAINER_NAME
           value: proxy-canary
-        # TODO(b/587369531): Remove once all rollback-eligible images disable
-        # Base64 intrinsics or bundle a patched JDK 25.
+        # TODO(b/587369531): Remove -XX:-UseBASE64Intrinsics once all
+        # rollback-eligible images disable Base64 intrinsics or bundle a
+        # patched JDK 25.
+        # Keep -Djdk.tls.server.enableSessionTicketExtension=false (also set in
+        # proxy/Dockerfile) to disable mTLS TLS session tickets for cached
+        # SslContexts.
         - name: JDK_JAVA_OPTIONS
-          value: "-XX:-UseBASE64Intrinsics"
+          value: "-XX:-UseBASE64Intrinsics -Djdk.tls.server.enableSessionTicketExtension=false"
