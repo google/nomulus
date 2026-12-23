@@ -19,7 +19,9 @@ import static google.registry.persistence.transaction.TransactionManagerFactory.
 
 import com.google.common.collect.ImmutableList;
 import google.registry.model.domain.RegistryLock;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 /** Data access object for {@link RegistryLock}. */
 public final class RegistryLockDao {
@@ -102,12 +104,85 @@ public final class RegistryLockDao {
     tm().assertInTransaction();
     return tm().query(
             "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
-                + " lock.unlockCompletionTime IS NOT NULL ORDER BY lock.revisionId DESC",
+                + " lock.lockCompletionTime IS NOT NULL AND lock.unlockCompletionTime IS NOT NULL"
+                + " ORDER BY lock.revisionId DESC",
             RegistryLock.class)
         .setParameter("repoId", repoId)
         .setMaxResults(1)
         .getResultStream()
         .findFirst();
+  }
+
+  /**
+   * Returns all verified unlocks for the given domain repo ID that do not yet have a {@code relock}
+   * recorded, ordered from newest to oldest revision.
+   */
+  public static ImmutableList<RegistryLock> getUnrelockedVerifiedUnlocksByRepoId(String repoId) {
+    tm().assertInTransaction();
+    return ImmutableList.copyOf(
+        tm().query(
+                "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
+                    + " lock.lockCompletionTime IS NOT NULL AND lock.unlockCompletionTime IS NOT"
+                    + " NULL AND lock.relock IS NULL ORDER BY lock.revisionId DESC",
+                RegistryLock.class)
+            .setParameter("repoId", repoId)
+            .getResultList());
+  }
+
+  /**
+   * Returns true if any verified superuser {@link RegistryLock} exists for {@code repoId} with a
+   * revision ID strictly greater than {@code revisionId}.
+   */
+  public static boolean hasVerifiedSuperuserLockAfterRevision(String repoId, long revisionId) {
+    tm().assertInTransaction();
+    return tm().query(
+                "SELECT COUNT(*) FROM RegistryLock lock WHERE lock.repoId = :repoId AND"
+                    + " lock.lockCompletionTime IS NOT NULL AND lock.isSuperuser = true AND"
+                    + " lock.revisionId > :revisionId",
+                Long.class)
+            .setParameter("repoId", repoId)
+            .setParameter("revisionId", revisionId)
+            .getSingleResult()
+        > 0;
+  }
+
+  /**
+   * Closes all open {@link RegistryLock} rows (those with a null {@code unlockCompletionTime}) for
+   * the given domain repo ID by recording {@code now} as their unlock completion time.
+   */
+  public static void closeOpenLocksForRepoId(String repoId, Instant now) {
+    closeOpenLocksForRepoId(repoId, now, lock -> true);
+  }
+
+  /**
+   * Closes all open {@link RegistryLock} rows for the given domain repo ID except the row with
+   * {@code excludedRevisionId}.
+   */
+  public static void closeOpenLocksForRepoIdExcluding(
+      String repoId, long excludedRevisionId, Instant now) {
+    closeOpenLocksForRepoId(
+        repoId, now, lock -> !Long.valueOf(excludedRevisionId).equals(lock.getRevisionId()));
+  }
+
+  private static void closeOpenLocksForRepoId(
+      String repoId, Instant now, Predicate<RegistryLock> filter) {
+    tm().assertInTransaction();
+    checkNotNull(repoId, "Null repo ID");
+    checkNotNull(now, "Null close time");
+    getOpenLocksByRepoId(repoId).stream()
+        .filter(filter)
+        .forEach(lock -> save(lock.asBuilder().setUnlockCompletionTime(now).build()));
+  }
+
+  private static ImmutableList<RegistryLock> getOpenLocksByRepoId(String repoId) {
+    tm().assertInTransaction();
+    return ImmutableList.copyOf(
+        tm().query(
+                "SELECT lock FROM RegistryLock lock WHERE lock.repoId = :repoId"
+                    + " AND lock.unlockCompletionTime IS NULL",
+                RegistryLock.class)
+            .setParameter("repoId", repoId)
+            .getResultList());
   }
 
   public static RegistryLock save(RegistryLock registryLock) {

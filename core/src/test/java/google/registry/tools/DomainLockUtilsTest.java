@@ -14,14 +14,24 @@
 
 package google.registry.tools;
 
+import static com.google.common.collect.Sets.union;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.batch.AsyncTaskEnqueuer.QUEUE_ASYNC_ACTIONS;
+import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
+import static google.registry.model.eppcommon.StatusValue.PENDING_TRANSFER;
+import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
+import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
+import static google.registry.model.eppcommon.StatusValue.SERVER_RENEW_PROHIBITED;
+import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
 import static google.registry.testing.DatabaseHelper.assertNoBillingEvents;
 import static google.registry.testing.DatabaseHelper.createTlds;
 import static google.registry.testing.DatabaseHelper.getHistoryEntriesOfType;
 import static google.registry.testing.DatabaseHelper.getOnlyHistoryEntryOfType;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
+import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
+import static google.registry.testing.DatabaseHelper.persistDomainAsDeleted;
+import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.SqlHelper.getRegistryLockByRevisionId;
 import static google.registry.testing.SqlHelper.getRegistryLockByVerificationCode;
@@ -32,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.google.cloud.tasks.v2.HttpMethod;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import google.registry.batch.RelockDomainAction;
 import google.registry.model.billing.BillingBase;
 import google.registry.model.billing.BillingBase.Reason;
@@ -42,7 +53,9 @@ import google.registry.model.console.UserRoles;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.RegistryLock;
+import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.host.Host;
+import google.registry.model.registrar.Registrar;
 import google.registry.model.reporting.HistoryEntry;
 import google.registry.model.tld.Tld;
 import google.registry.persistence.transaction.JpaTestExtensions;
@@ -59,9 +72,16 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
@@ -513,7 +533,7 @@ public final class DomainLockUtilsTest {
   }
 
   @Test
-  void testFailure_applyUnlock_supersededByNewerLock() {
+  void testFailure_applyUnlock_closedByNewerAdminLock() {
     domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
     RegistryLock unlockRequest =
         domainLockUtils.saveNewRegistryUnlockRequest(
@@ -521,16 +541,30 @@ public final class DomainLockUtilsTest {
     clock.advanceOneMilli();
     domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
 
-    IllegalArgumentException thrown =
-        assertThrows(
-            IllegalArgumentException.class,
-            () ->
-                domainLockUtils.verifyVerificationCode(
-                    unlockRequest.getVerificationCode(), NON_ADMIN_USER));
-    assertThat(thrown)
-        .hasMessageThat()
-        .isEqualTo(
-            "The pending unlock on example.tld has been superseded; please request a new unlock");
+    assertVerifyFails(
+        unlockRequest.getVerificationCode(),
+        NON_ADMIN_USER,
+        String.format(
+            "Lock/unlock with code %s is already completed", unlockRequest.getVerificationCode()));
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testFailure_applyUnlock_supersededByNewerPendingLock() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock unlockRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    clock.advanceOneMilli();
+    domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", null, true);
+
+    assertVerifyFails(
+        unlockRequest.getVerificationCode(),
+        NON_ADMIN_USER,
+        "The pending unlock on example.tld has been superseded; please request a new unlock");
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
   }
 
   @Test
@@ -649,6 +683,637 @@ public final class DomainLockUtilsTest {
         .isEqualTo(
             String.format(
                 "Lock with ID %s not configured for relock", lockWithoutDuration.getRevisionId()));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "DISABLED, true, Registrar TheRegistrar is not live",
+    "ACTIVE, false, Registry lock not allowed for registrar TheRegistrar",
+  })
+  void testFailure_lock_disallowedRegistrar(
+      Registrar.State state, boolean allowed, String expectedMessage) {
+    RegistryLock pending =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    setRegistrarFlags(state, allowed);
+    assertCreateLockFails("TheRegistrar", expectedMessage);
+    assertVerifyFails(pending.getVerificationCode(), NON_ADMIN_USER, expectedMessage);
+    assertNoDomainChanges();
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "DISABLED, true, Registrar TheRegistrar is not live",
+    "ACTIVE, false, Registry lock not allowed for registrar TheRegistrar",
+  })
+  void testFailure_unlock_disallowedRegistrar(
+      Registrar.State state, boolean allowed, String expectedMessage) {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock unlock =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    setRegistrarFlags(state, allowed);
+    assertCreateUnlockFails("TheRegistrar", false, expectedMessage);
+    assertVerifyFails(unlock.getVerificationCode(), NON_ADMIN_USER, expectedMessage);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testSuccess_adminLockAndUnlock_ignoresRegistrarLiveAndAllowedFlags() {
+    setRegistrarFlags(Registrar.State.DISABLED, false);
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    verifyProperlyLockedDomain(true);
+    domainLockUtils.administrativelyApplyUnlock(
+        DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+    verifyProperlyUnlockedDomain(true);
+  }
+
+  @Test
+  void testFailure_nonAdminUsingAdminRegistrarId_rejectedForOtherRegistrarDomain() {
+    persistResource(
+        persistNewRegistrar("adminreg").asBuilder().setRegistryLockAllowed(true).build());
+    User adminRegNonAdminUser =
+        new User.Builder()
+            .setEmailAddress("user@adminreg.com")
+            .setUserRoles(
+                new UserRoles.Builder()
+                    .setRegistrarRoles(ImmutableMap.of("adminreg", RegistrarRole.PRIMARY_CONTACT))
+                    .build())
+            .build();
+    String expected = "Domain example.tld is not owned by registrar adminreg";
+
+    assertCreateLockFails("adminreg", expected);
+    RegistryLock rawLock =
+        saveRegistryLock(
+            rawLockBuilder("adminreg", "111111111ABCDEFGHJKLMNPQRSTUVWXY", false).build());
+    assertVerifyFails(rawLock.getVerificationCode(), adminRegNonAdminUser, expected);
+    assertNoDomainChanges();
+
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    assertCreateUnlockFails("adminreg", false, expected);
+    Instant requestTime =
+        getRegistryLockByRevisionId(rawLock.getRevisionId()).get().getLockRequestTime();
+    RegistryLock rawUnlock =
+        saveRegistryLock(
+            rawLockBuilder("adminreg", "222222222ABCDEFGHJKLMNPQRSTUVWXY", false)
+                .setLockCompletionTime(requestTime)
+                .setUnlockRequestTime(requestTime)
+                .build());
+    assertVerifyFails(rawUnlock.getVerificationCode(), adminRegNonAdminUser, expected);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideDisallowedLockStatuses")
+  void testFailure_lock_disallowedStatuses(
+      ImmutableSet<StatusValue> statuses, String expectedMessage) {
+    RegistryLock pending =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    domain = persistResource(domain.asBuilder().addStatusValues(statuses).build());
+    assertCreateLockFails("TheRegistrar", expectedMessage);
+    assertVerifyFails(pending.getVerificationCode(), NON_ADMIN_USER, expectedMessage);
+    assertNoDomainChanges();
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<Arguments> provideDisallowedLockStatuses() {
+    String serverStatusMsg =
+        "Domain example.tld cannot be locked while server statuses are present";
+    return Stream.of(
+        Arguments.of(
+            ImmutableSet.of(PENDING_DELETE),
+            "Domain example.tld cannot be locked while in pending delete"),
+        Arguments.of(
+            ImmutableSet.of(PENDING_TRANSFER),
+            "Domain example.tld cannot be locked while in pending transfer"),
+        Arguments.of(ImmutableSet.of(SERVER_UPDATE_PROHIBITED), serverStatusMsg),
+        Arguments.of(ImmutableSet.of(SERVER_HOLD), serverStatusMsg),
+        Arguments.of(
+            union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(SERVER_HOLD, SERVER_RENEW_PROHIBITED))
+                .immutableCopy(),
+            serverStatusMsg));
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideDisallowedUnlockStatuses")
+  void testFailure_unlock_disallowedStatuses(
+      ImmutableSet<StatusValue> domainStatuses, String expectedMessage) {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock unlock =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    persistResource(loadByEntity(domain).asBuilder().setStatusValues(domainStatuses).build());
+    assertCreateUnlockFails("TheRegistrar", false, expectedMessage);
+    assertVerifyFails(unlock.getVerificationCode(), NON_ADMIN_USER, expectedMessage);
+    assertThat(loadByEntity(domain).getStatusValues()).containsAtLeastElementsIn(domainStatuses);
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<Arguments> provideDisallowedUnlockStatuses() {
+    String serverStatusMsg =
+        "Domain example.tld cannot be unlocked while server statuses are present";
+    String partialLockMsg = "Domain example.tld is not fully registry-locked";
+    return Stream.of(
+        Arguments.of(
+            union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(PENDING_DELETE)).immutableCopy(),
+            "Domain example.tld cannot be unlocked while in pending delete"),
+        Arguments.of(
+            union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(PENDING_TRANSFER)).immutableCopy(),
+            "Domain example.tld cannot be unlocked while in pending transfer"),
+        Arguments.of(
+            ImmutableSet.of(SERVER_DELETE_PROHIBITED, SERVER_UPDATE_PROHIBITED), partialLockMsg),
+        Arguments.of(ImmutableSet.of(SERVER_DELETE_PROHIBITED), partialLockMsg),
+        Arguments.of(
+            union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(SERVER_HOLD)).immutableCopy(),
+            serverStatusMsg),
+        Arguments.of(
+            union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(SERVER_RENEW_PROHIBITED)).immutableCopy(),
+            serverStatusMsg));
+  }
+
+  @Test
+  void testFailure_applyLock_closedPendingLock() {
+    RegistryLock lock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    saveRegistryLock(
+        lock.asBuilder().setUnlockCompletionTime(Instant.parse("2024-01-01T00:00:00Z")).build());
+    assertVerifyFails(
+        lock.getVerificationCode(),
+        NON_ADMIN_USER,
+        String.format("Lock/unlock with code %s is already completed", lock.getVerificationCode()));
+    assertNoDomainChanges();
+  }
+
+  @Test
+  void testFailure_applyLock_supersededByNewerLock() {
+    RegistryLock firstLock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", null, true);
+
+    assertVerifyFails(
+        firstLock.getVerificationCode(),
+        NON_ADMIN_USER,
+        "The pending lock on example.tld has been superseded; please request a new lock");
+    assertNoDomainChanges();
+  }
+
+  @Test
+  void testFailure_applyLock_adminVerifyingNonSuperuserLock_enforcesNonAdminGuards() {
+    RegistryLock lock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    domain = persistResource(domain.asBuilder().addStatusValue(SERVER_HOLD).build());
+    assertVerifyFails(
+        lock.getVerificationCode(),
+        ADMIN_USER,
+        "Domain example.tld cannot be locked while server statuses are present");
+    assertNoDomainChanges();
+  }
+
+  @Test
+  void testFailure_applyUnlock_adminVerifyingNonSuperuserUnlock_enforcesNonAdminGuards() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock unlock =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    persistResource(loadByEntity(domain).asBuilder().addStatusValue(SERVER_HOLD).build());
+    assertVerifyFails(
+        unlock.getVerificationCode(),
+        ADMIN_USER,
+        "Domain example.tld cannot be unlocked while server statuses are present");
+  }
+
+  @Test
+  void testSuccess_adminUnlockCustomerLock_preservesRowMetadataAndSkipsBilling() {
+    RegistryLock customerLock =
+        domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    RegistryLock unlocked =
+        domainLockUtils.administrativelyApplyUnlock(
+            DOMAIN_NAME, "adminreg", true, Optional.empty());
+
+    assertThat(unlocked.getRevisionId()).isEqualTo(customerLock.getRevisionId());
+    assertThat(unlocked.isSuperuser()).isFalse();
+    assertThat(unlocked.getRegistrarId()).isEqualTo("TheRegistrar");
+    assertCustomerLockAdminUnlockHistoryAndBilling(unlocked);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = StatusValue.class,
+      names = {"SERVER_HOLD", "SERVER_RENEW_PROHIBITED"})
+  void testFailure_adminUnlockWithRegistrarId_rejectsServerStatuses(StatusValue status) {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    persistResource(loadByEntity(domain).asBuilder().addStatusValue(status).build());
+    String expected = "Domain example.tld cannot be unlocked while server statuses are present";
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    domainLockUtils.administrativelyApplyUnlock(
+                        DOMAIN_NAME, "TheRegistrar", true, Optional.empty())))
+        .hasMessageThat()
+        .isEqualTo(expected);
+    assertCreateUnlockFails("TheRegistrar", true, expected);
+    assertCreateUnlockFails("adminreg", true, expected);
+  }
+
+  @Test
+  void testSuccess_adminUnlockWithRegistryAdminRegistrarId_allowsServerHoldAndRenewProhibited() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .addStatusValues(ImmutableSet.of(SERVER_HOLD, SERVER_RENEW_PROHIBITED))
+            .build());
+    domainLockUtils.administrativelyApplyUnlock(DOMAIN_NAME, "adminreg", true, Optional.empty());
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeast(SERVER_HOLD, SERVER_RENEW_PROHIBITED);
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testSuccess_applyLock_closesPriorOpenLocks(boolean administrative) {
+    RegistryLock priorVerified =
+        domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    RegistryLock priorPending =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", null, true);
+    clock.advanceOneMilli();
+
+    RegistryLock appliedLock;
+    if (administrative) {
+      appliedLock = domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "adminreg", null, true);
+    } else {
+      RegistryLock latestPending =
+          domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", null, true);
+      clock.advanceOneMilli();
+      appliedLock =
+          domainLockUtils.verifyVerificationCode(latestPending.getVerificationCode(), ADMIN_USER);
+    }
+
+    Instant applyTime = appliedLock.getLockCompletionTime().get();
+    assertThat(unlockTimeOf(priorVerified)).hasValue(applyTime);
+    assertThat(unlockTimeOf(priorPending)).hasValue(applyTime);
+    assertThat(appliedLock.getUnlockCompletionTime()).isEmpty();
+  }
+
+  @Test
+  void testSuccess_regularLock_doesNotAttachAsRelockOfSuperuserUnlock() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    RegistryLock superuserUnlock =
+        domainLockUtils.administrativelyApplyUnlock(
+            DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+    clock.advanceOneMilli();
+    RegistryLock customerLock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    domainLockUtils.verifyVerificationCode(customerLock.getVerificationCode(), NON_ADMIN_USER);
+
+    assertThat(getRegistryLockByRevisionId(superuserUnlock.getRevisionId()).get().getRelock())
+        .isNull();
+  }
+
+  @Test
+  void testSuccess_superuserLock_linksPriorSuperuserUnlockAcrossInterveningCustomerUnlock() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    RegistryLock adminUnlock =
+        domainLockUtils.administrativelyApplyUnlock(
+            DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+    clock.advanceOneMilli();
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock customerUnlock =
+        domainLockUtils.administrativelyApplyUnlock(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    assertThat(getRegistryLockByRevisionId(adminUnlock.getRevisionId()).get().getRelock()).isNull();
+
+    clock.advanceOneMilli();
+    RegistryLock relock =
+        domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    assertThat(getRegistryLockByRevisionId(adminUnlock.getRevisionId()).get().getRelock())
+        .isEqualTo(relock);
+    assertThat(getRegistryLockByRevisionId(customerUnlock.getRevisionId()).get().getRelock())
+        .isEqualTo(relock);
+
+    // Subsequent lock does not overwrite already-recorded relock references.
+    clock.advanceOneMilli();
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+    assertThat(
+            getRegistryLockByRevisionId(adminUnlock.getRevisionId())
+                .get()
+                .getRelock()
+                .getRevisionId())
+        .isEqualTo(relock.getRevisionId());
+  }
+
+  @Test
+  void testSuccess_twoStepAdminUnlockCustomerLock_requiresAdminAndSkipsBilling() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    RegistryLock unlockRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+    assertThat(unlockRequest.isSuperuser()).isFalse();
+    assertThat(unlockRequest.getRegistrarId()).isEqualTo("TheRegistrar");
+    assertThat(unlockRequest.getVerificationCode()).startsWith("admin_");
+
+    // Non-admin user must not be able to redeem an admin-initiated unlock request.
+    assertVerifyFails(
+        unlockRequest.getVerificationCode(),
+        NON_ADMIN_USER,
+        "Non-admin user cannot complete admin unlock");
+
+    // Admin verification completes the unlock with superuser history, no unlock billing, and
+    // preserves isSuperuser=false on the lock row.
+    RegistryLock unlocked =
+        domainLockUtils.verifyVerificationCode(unlockRequest.getVerificationCode(), ADMIN_USER);
+    assertThat(unlocked.isSuperuser()).isFalse();
+    assertCustomerLockAdminUnlockHistoryAndBilling(unlocked);
+  }
+
+  @Test
+  void testSuccess_abandonedTwoStepAdminUnlock_allowsCustomerUnlockAndClearsRelockDuration() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    RegistryLock adminRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", true, Optional.of(Duration.ofHours(6)));
+    assertThat(adminRequest.isSuperuser()).isFalse();
+    assertThat(adminRequest.getRelockDuration()).hasValue(Duration.ofHours(6));
+
+    // After the admin unlock request expires without verification, the registrar can still unlock
+    // normally and the abandoned relockDuration does not leak into the new request.
+    clock.advanceBy(Duration.ofHours(2));
+    RegistryLock customerRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    assertThat(customerRequest.getRelockDuration()).isEmpty();
+    assertThat(customerRequest.getVerificationCode()).doesNotContain("admin_");
+
+    RegistryLock unlocked =
+        domainLockUtils.verifyVerificationCode(
+            customerRequest.getVerificationCode(), NON_ADMIN_USER);
+    assertThat(unlocked.getUnlockCompletionTime()).isPresent();
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+    cloudTasksHelper.assertNoTasksEnqueued(QUEUE_ASYNC_ACTIONS);
+  }
+
+  @Test
+  void testFailure_twoStepAdminUnlock_mismatchedRegistrarRejected() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    assertCreateUnlockFails(
+        "adminreg",
+        true,
+        "Cannot request two-step unlock for lock owned by registrar TheRegistrar under registrar"
+            + " adminreg; use unlock_domain instead");
+  }
+
+  @Test
+  void testFailure_createLock_rejectsCodeCollidingWithAdminUnlockPrefix() {
+    DomainLockUtils collidingUtils =
+        new DomainLockUtils(
+            new DeterministicStringGenerator("admin_1234567890"),
+            "adminreg",
+            cloudTasksHelper.getTestCloudTasksUtils());
+    IllegalStateException thrown =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                collidingUtils.saveNewRegistryLockRequest(
+                    DOMAIN_NAME, "TheRegistrar", POC_ID, false));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("Generated verification code must not start with reserved prefix admin_");
+  }
+
+  @Test
+  void testFailure_twoStepAdminUnlockCliLockedDomain_rejectsServerHoldAddedBeforeVerify() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "adminreg", null, true);
+    clock.advanceOneMilli();
+    RegistryLock unlockRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+    assertThat(unlockRequest.getRegistrarId()).isEqualTo("adminreg");
+    assertThat(unlockRequest.getVerificationCode()).doesNotContain("admin_");
+    persistResource(loadByEntity(domain).asBuilder().addStatusValue(SERVER_HOLD).build());
+
+    assertVerifyFails(
+        unlockRequest.getVerificationCode(),
+        ADMIN_USER,
+        "Domain example.tld cannot be unlocked while server statuses are present");
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testFailure_verifyLock_recreatedDomainRejected() {
+    RegistryLock lock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    persistDomainAsDeleted(domain, Instant.parse("2020-01-01T00:00:00Z"));
+    Domain recreated = persistResource(DatabaseHelper.newDomain(DOMAIN_NAME));
+
+    assertVerifyFails(
+        lock.getVerificationCode(),
+        NON_ADMIN_USER,
+        "Domain example.tld has been recreated since this lock request was created");
+    assertThat(loadByEntity(recreated).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testFailure_verifyUnlock_recreatedDomainWithSuperuserLockRejected() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock oldUnlock =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    persistDomainAsDeleted(loadByEntity(domain), Instant.parse("2020-01-01T00:00:00Z"));
+    Domain recreated = persistResource(DatabaseHelper.newDomain(DOMAIN_NAME));
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", null, true);
+
+    assertVerifyFails(
+        oldUnlock.getVerificationCode(),
+        NON_ADMIN_USER,
+        "Domain example.tld has been recreated since this lock request was created");
+    assertThat(loadByEntity(recreated).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testSuccess_twoStepAdminUnlockTransferredDomain_withPreservedSuperuserLock() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "adminreg", null, true);
+    transferDomainToNewRegistrar();
+    clock.advanceOneMilli();
+
+    RegistryLock unlockRequest =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "NewRegistrar", true, Optional.empty());
+    domainLockUtils.verifyVerificationCode(unlockRequest.getVerificationCode(), ADMIN_USER);
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testSuccess_createLock_ignoresStaleLosingRegistrarLockAfterTransfer() {
+    RegistryLock staleLosingLock =
+        saveRegistryLock(
+            rawLockBuilder("TheRegistrar", "111111111ABCDEFGHJKLMNPQRSTUVWXY", false).build());
+    transferDomainToNewRegistrar();
+    User newRegistrarUser =
+        new User.Builder()
+            .setEmailAddress("user@newregistrar.com")
+            .setUserRoles(
+                new UserRoles.Builder()
+                    .setRegistrarRoles(
+                        ImmutableMap.of("NewRegistrar", RegistrarRole.PRIMARY_CONTACT))
+                    .build())
+            .build();
+    clock.advanceOneMilli();
+
+    RegistryLock newLock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "NewRegistrar", POC_ID, false);
+    RegistryLock verified =
+        domainLockUtils.verifyVerificationCode(newLock.getVerificationCode(), newRegistrarUser);
+
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+    assertThat(unlockTimeOf(staleLosingLock)).hasValue(verified.getLockCompletionTime().get());
+  }
+
+  @Test
+  void testFailure_createLock_doesNotIgnoreOpenSuperuserLockAfterTransfer() {
+    saveRegistryLock(rawLockBuilder("adminreg", "111111111ABCDEFGHJKLMNPQRSTUVWXY", true).build());
+    transferDomainToNewRegistrar();
+    assertCreateLockFails(
+        "NewRegistrar", "A pending or completed lock action already exists for example.tld");
+  }
+
+  @Test
+  void testSuccess_verifyAndApplyUnlock_closesStrayOpenLocks() {
+    // Simulate a pre-existing stray open row with a lower revision ID than the active lock being
+    // unlocked so verifyAndApplyUnlock's most-recent check passes and closes the stray row.
+    RegistryLock strayPending =
+        saveRegistryLock(
+            rawLockBuilder("TheRegistrar", "111111111ABCDEFGHJKLMNPQRSTUVWXY", false).build());
+    persistResource(domain.asBuilder().setStatusValues(REGISTRY_LOCK_STATUSES).build());
+    Instant requestTime =
+        getRegistryLockByRevisionId(strayPending.getRevisionId()).get().getLockRequestTime();
+    RegistryLock unlockRequest =
+        saveRegistryLock(
+            rawLockBuilder("TheRegistrar", "222222222ABCDEFGHJKLMNPQRSTUVWXY", false)
+                .setLockCompletionTime(requestTime)
+                .setUnlockRequestTime(requestTime)
+                .build());
+    clock.advanceOneMilli();
+
+    RegistryLock unlocked =
+        domainLockUtils.verifyVerificationCode(unlockRequest.getVerificationCode(), NON_ADMIN_USER);
+
+    assertThat(unlockTimeOf(strayPending)).hasValue(unlocked.getUnlockCompletionTime().get());
+  }
+
+  @Test
+  void testSuccess_administrativelyApplyUnlock_closesStrayOpenLocks() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    clock.advanceOneMilli();
+    RegistryLock strayPending =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", null, true);
+    clock.advanceOneMilli();
+
+    RegistryLock unlocked =
+        domainLockUtils.administrativelyApplyUnlock(
+            DOMAIN_NAME, "adminreg", true, Optional.empty());
+
+    assertThat(unlockTimeOf(strayPending)).hasValue(unlocked.getUnlockCompletionTime().get());
+  }
+
+  private void setRegistrarFlags(Registrar.State state, boolean registryLockAllowed) {
+    persistResource(
+        loadRegistrar("TheRegistrar")
+            .asBuilder()
+            .setState(state)
+            .setRegistryLockAllowed(registryLockAllowed)
+            .build());
+  }
+
+  private void transferDomainToNewRegistrar() {
+    persistResource(loadRegistrar("NewRegistrar").asBuilder().setRegistryLockAllowed(true).build());
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setPersistedCurrentSponsorRegistrarId("NewRegistrar")
+            .build());
+  }
+
+  private void assertCreateLockFails(String registrarId, String expectedMessage) {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                domainLockUtils.saveNewRegistryLockRequest(
+                    DOMAIN_NAME, registrarId, POC_ID, false));
+    assertThat(thrown).hasMessageThat().isEqualTo(expectedMessage);
+  }
+
+  private void assertCreateUnlockFails(
+      String registrarId, boolean isAdmin, String expectedMessage) {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                domainLockUtils.saveNewRegistryUnlockRequest(
+                    DOMAIN_NAME, registrarId, isAdmin, Optional.empty()));
+    assertThat(thrown).hasMessageThat().isEqualTo(expectedMessage);
+  }
+
+  private void assertVerifyFails(String verificationCode, User user, String expectedMessage) {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> domainLockUtils.verifyVerificationCode(verificationCode, user));
+    assertThat(thrown).hasMessageThat().isEqualTo(expectedMessage);
+  }
+
+  private RegistryLock.Builder rawLockBuilder(
+      String registrarId, String verificationCode, boolean isSuperuser) {
+    RegistryLock.Builder builder =
+        new RegistryLock.Builder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName(DOMAIN_NAME)
+            .setRegistrarId(registrarId)
+            .setVerificationCode(verificationCode)
+            .isSuperuser(isSuperuser);
+    if (!isSuperuser) {
+      builder.setRegistryLockEmail(POC_ID);
+    }
+    return builder;
+  }
+
+  private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
+    return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
+  }
+
+  private void assertCustomerLockAdminUnlockHistoryAndBilling(RegistryLock unlocked) {
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+    ImmutableList<DomainHistory> historyEntries =
+        getHistoryEntriesOfType(domain, HistoryEntry.Type.DOMAIN_UPDATE, DomainHistory.class);
+    assertThat(historyEntries).hasSize(2);
+    DomainHistory lockHistory = historyEntries.get(0);
+    DomainHistory unlockHistory = historyEntries.get(1);
+    assertThat(unlocked.getUnlockCompletionTime()).hasValue(unlockHistory.getModificationTime());
+    assertThat(lockHistory.getBySuperuser()).isFalse();
+    assertThat(lockHistory.getRequestedByRegistrar()).isTrue();
+    assertThat(unlockHistory.getBySuperuser()).isTrue();
+    assertThat(unlockHistory.getRequestedByRegistrar()).isFalse();
+    // Only the original non-admin lock is billed; the admin unlock is not billed.
+    DatabaseHelper.assertBillingEvents(
+        new BillingEvent.Builder()
+            .setReason(Reason.SERVER_STATUS)
+            .setTargetId(domain.getForeignKey())
+            .setRegistrarId(domain.getCurrentSponsorRegistrarId())
+            .setCost(Tld.get(domain.getTld()).getRegistryLockOrUnlockBillingCost())
+            .setEventTime(lockHistory.getModificationTime())
+            .setBillingTime(lockHistory.getModificationTime())
+            .setDomainHistory(lockHistory)
+            .build());
   }
 
   private void verifyProperlyLockedDomain(boolean isAdmin) {

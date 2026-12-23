@@ -17,7 +17,6 @@ package google.registry.batch;
 import static com.google.common.base.Preconditions.checkArgument;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.request.Action.Method.POST;
-import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.DateTimeUtils.isAtOrAfter;
 import static jakarta.servlet.http.HttpServletResponse.SC_NO_CONTENT;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
@@ -30,6 +29,7 @@ import google.registry.groups.GmailClient;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.eppcommon.StatusValue;
+import google.registry.model.registrar.Registrar;
 import google.registry.model.tld.RegistryLockDao;
 import google.registry.persistence.VKey;
 import google.registry.request.Action;
@@ -42,7 +42,9 @@ import jakarta.inject.Inject;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Task that re-locks a previously-Registry-Locked domain after a predetermined period of time. */
 @Action(
@@ -86,6 +88,7 @@ public class RelockDomainAction implements Runnable {
   private final int previousAttempts;
   private final InternetAddress alertRecipientAddress;
   private final String supportEmail;
+  private final String registryAdminClientId;
   private final GmailClient gmailClient;
   private final DomainLockUtils domainLockUtils;
   private final Response response;
@@ -96,6 +99,7 @@ public class RelockDomainAction implements Runnable {
       @Parameter(PREVIOUS_ATTEMPTS_PARAM) int previousAttempts,
       @Config("newAlertRecipientEmailAddress") InternetAddress alertRecipientAddress,
       @Config("supportEmail") String supportEmail,
+      @Config("registryAdminClientId") String registryAdminClientId,
       GmailClient gmailClient,
       DomainLockUtils domainLockUtils,
       Response response) {
@@ -103,6 +107,7 @@ public class RelockDomainAction implements Runnable {
     this.previousAttempts = previousAttempts;
     this.alertRecipientAddress = alertRecipientAddress;
     this.supportEmail = supportEmail;
+    this.registryAdminClientId = registryAdminClientId;
     this.gmailClient = gmailClient;
     this.domainLockUtils = domainLockUtils;
     this.response = response;
@@ -119,43 +124,48 @@ public class RelockDomainAction implements Runnable {
      * retry behavior. */
     response.setStatus(SC_NO_CONTENT);
     response.setContentType(MediaType.PLAIN_TEXT_UTF_8);
-    tm().transact(this::relockDomain);
+    relockDomain();
   }
 
+  private record RelockState(
+      RegistryLock oldLock,
+      Domain domain,
+      Instant now,
+      boolean hasRelock,
+      Optional<RegistryLock> mostRecentVerifiedLock,
+      boolean hasNewerVerifiedSuperuserLock,
+      Optional<Registrar> registrar) {}
+
   private void relockDomain() {
-    RegistryLock oldLock = null;
-    Domain domain;
+    AtomicReference<RegistryLock> loadedOldLock = new AtomicReference<>();
+    RelockState state;
     try {
-      oldLock =
-          RegistryLockDao.getByRevisionId(oldUnlockRevisionId)
-              .orElseThrow(
-                  () ->
-                      new IllegalArgumentException(
-                          String.format("Unknown revision ID %d", oldUnlockRevisionId)));
-      domain =
-          tm().loadByKey(VKey.create(Domain.class, oldLock.getRepoId()))
-              .cloneProjectedAtTime(tm().getTxTime());
+      state = tm().transact(() -> loadRelockState(loadedOldLock));
     } catch (Throwable t) {
-      handleTransientFailure(Optional.ofNullable(oldLock), t);
+      handleTransientFailure(Optional.ofNullable(loadedOldLock.get()), t);
       return;
     }
 
-    if (domain.getStatusValues().containsAll(REGISTRY_LOCK_STATUSES)
-        || oldLock.getRelock() != null) {
+    RegistryLock oldLock = state.oldLock();
+    if (isAlreadyManuallyRelocked(
+        oldLock,
+        state.hasRelock(),
+        state.mostRecentVerifiedLock(),
+        state.hasNewerVerifiedSuperuserLock())) {
       // The domain was manually locked, so we shouldn't worry about re-locking
       String message =
           String.format(
               "Domain %s is already manually re-locked, skipping automated re-lock.",
-              domain.getDomainName());
+              state.domain().getDomainName());
       logger.atInfo().log(message);
       response.setPayload(message);
       return;
     }
     try {
-      verifyDomainAndLockState(oldLock, domain);
-    } catch (Throwable t) {
+      verifyDomainAndLockState(oldLock, state.domain(), state.registrar(), state.now());
+    } catch (IllegalArgumentException e) {
       // If the domain was, for example, transferred, then notify the old registrar and don't retry.
-      handleNonRetryableFailure(oldLock, t);
+      handleNonRetryableFailure(oldLock, e);
       return;
     }
     try {
@@ -163,6 +173,54 @@ public class RelockDomainAction implements Runnable {
     } catch (Throwable t) {
       handleTransientFailure(Optional.of(oldLock), t);
     }
+  }
+
+  private RelockState loadRelockState(AtomicReference<RegistryLock> loadedOldLock) {
+    Instant now = tm().getTxTime();
+    RegistryLock oldLock =
+        RegistryLockDao.getByRevisionId(oldUnlockRevisionId)
+            .orElseThrow(
+                () ->
+                    new IllegalArgumentException(
+                        String.format("Unknown revision ID %d", oldUnlockRevisionId)));
+    loadedOldLock.set(oldLock);
+    Domain domain =
+        tm().loadByKey(VKey.create(Domain.class, oldLock.getRepoId())).cloneProjectedAtTime(now);
+    boolean hasRelock = oldLock.getRelock() != null;
+    Optional<RegistryLock> mostRecentVerifiedLock =
+        RegistryLockDao.getMostRecentVerifiedLockByRepoId(oldLock.getRepoId());
+    boolean hasNewerVerifiedSuperuserLock =
+        oldLock.isSuperuser()
+            && RegistryLockDao.hasVerifiedSuperuserLockAfterRevision(
+                oldLock.getRepoId(), oldLock.getRevisionId());
+    Optional<Registrar> registrar =
+        oldLock.isSuperuser()
+            ? Optional.empty()
+            : Registrar.loadByRegistrarId(oldLock.getRegistrarId());
+    return new RelockState(
+        oldLock,
+        domain,
+        now,
+        hasRelock,
+        mostRecentVerifiedLock,
+        hasNewerVerifiedSuperuserLock,
+        registrar);
+  }
+
+  private static boolean isAlreadyManuallyRelocked(
+      RegistryLock oldLock,
+      boolean hasRelock,
+      Optional<RegistryLock> mostRecentVerifiedLock,
+      boolean hasNewerVerifiedSuperuserLock) {
+    if (hasRelock || (oldLock.isSuperuser() && hasNewerVerifiedSuperuserLock)) {
+      return true;
+    }
+    return mostRecentVerifiedLock
+        .filter(
+            lock ->
+                lock.getRevisionId() >= oldLock.getRevisionId()
+                    && (!oldLock.isSuperuser() || lock.isSuperuser()))
+        .isPresent();
   }
 
   private void applyRelock(RegistryLock oldLock) {
@@ -179,7 +237,8 @@ public class RelockDomainAction implements Runnable {
     }
   }
 
-  private void verifyDomainAndLockState(RegistryLock oldLock, Domain domain) {
+  private void verifyDomainAndLockState(
+      RegistryLock oldLock, Domain domain, Optional<Registrar> registrarOptional, Instant now) {
     // Domain shouldn't be deleted or have a pending transfer/delete
     String domainName = domain.getDomainName();
     ImmutableSet<StatusValue> statusValues = domain.getStatusValues();
@@ -188,19 +247,35 @@ public class RelockDomainAction implements Runnable {
         "Domain %s has a pending delete.",
         domainName);
     checkArgument(
-        !isAtOrAfter(tm().getTxTime(), domain.getDeletionTime()),
-        "Domain %s has been deleted.",
-        domainName);
+        !isAtOrAfter(now, domain.getDeletionTime()), "Domain %s has been deleted.", domainName);
     checkArgument(
         !statusValues.contains(StatusValue.PENDING_TRANSFER),
         "Domain %s has a pending transfer.",
         domainName);
-    checkArgument(
-        domain.getCurrentSponsorRegistrarId().equals(oldLock.getRegistrarId()),
-        "Domain %s has been transferred from registrar %s to registrar %s since the unlock.",
-        domainName,
-        oldLock.getRegistrarId(),
-        domain.getCurrentSponsorRegistrarId());
+    if (!oldLock.isSuperuser() || !registryAdminClientId.equals(oldLock.getRegistrarId())) {
+      checkArgument(
+          domain.getCurrentSponsorRegistrarId().equals(oldLock.getRegistrarId()),
+          "Domain %s has been transferred from registrar %s to registrar %s since the unlock.",
+          domainName,
+          oldLock.getRegistrarId(),
+          domain.getCurrentSponsorRegistrarId());
+    }
+    if (!oldLock.isSuperuser()) {
+      checkArgument(
+          statusValues.stream().noneMatch(StatusValue::isServerSettable),
+          "Domain %s cannot be re-locked while server statuses are present.",
+          domainName);
+      Registrar registrar =
+          registrarOptional.orElseThrow(
+              () ->
+                  new IllegalArgumentException(
+                      String.format("Registrar %s does not exist.", oldLock.getRegistrarId())));
+      checkArgument(registrar.isLive(), "Registrar %s is not live.", oldLock.getRegistrarId());
+      checkArgument(
+          registrar.isRegistryLockAllowed(),
+          "Registry lock not allowed for registrar %s.",
+          oldLock.getRegistrarId());
+    }
   }
 
   private void handleNonRetryableFailure(RegistryLock oldLock, Throwable t) {
@@ -280,6 +355,9 @@ public class RelockDomainAction implements Runnable {
   }
 
   private InternetAddress getEmailRecipient(RegistryLock lock) {
+    if (lock.getRegistryLockEmail() == null) {
+      return alertRecipientAddress;
+    }
     try {
       return new InternetAddress(lock.getRegistryLockEmail());
     } catch (AddressException e) {
