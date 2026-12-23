@@ -2,8 +2,8 @@
 -- PostgreSQL database dump
 --
 
--- Dumped from database version 17.11
--- Dumped by pg_dump version 17.11
+-- Dumped from database version 17.12
+-- Dumped by pg_dump version 17.12
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -413,6 +413,20 @@ CREATE TABLE public."Domain" (
     current_package_token text,
     lordn_phase text DEFAULT 'NONE'::text NOT NULL,
     last_update_time_via_epp timestamp with time zone
+);
+
+
+--
+-- Name: DomainAdminServerStatus; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public."DomainAdminServerStatus" (
+    domain_repo_id text NOT NULL,
+    status text NOT NULL,
+    applied_by text,
+    applied_time timestamp with time zone NOT NULL,
+    reason text,
+    CONSTRAINT chk_domain_admin_server_status_status CHECK ((status = ANY (ARRAY['SERVER_DELETE_PROHIBITED'::text, 'SERVER_HOLD'::text, 'SERVER_RENEW_PROHIBITED'::text, 'SERVER_TRANSFER_PROHIBITED'::text, 'SERVER_UPDATE_PROHIBITED'::text])))
 );
 
 
@@ -1495,6 +1509,14 @@ ALTER TABLE ONLY public."DelegationSignerData"
 
 ALTER TABLE ONLY public."DnsRefreshRequest"
     ADD CONSTRAINT "DnsRefreshRequest_pkey" PRIMARY KEY (id);
+
+
+--
+-- Name: DomainAdminServerStatus DomainAdminServerStatus_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public."DomainAdminServerStatus"
+    ADD CONSTRAINT "DomainAdminServerStatus_pkey" PRIMARY KEY (domain_repo_id, status);
 
 
 --
@@ -2761,6 +2783,14 @@ ALTER TABLE ONLY public."BillingRecurrence"
 
 ALTER TABLE ONLY public."ConsoleUpdateHistory"
     ADD CONSTRAINT fk_console_update_history_acting_user FOREIGN KEY (acting_user) REFERENCES public."User"(email_address) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: DomainAdminServerStatus fk_domain_admin_server_status_domain_repo_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public."DomainAdminServerStatus"
+    ADD CONSTRAINT fk_domain_admin_server_status_domain_repo_id FOREIGN KEY (domain_repo_id) REFERENCES public."Domain"(repo_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
 
 
 --

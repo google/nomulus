@@ -231,3 +231,4 @@ V230__registrar_drop_xap_enabled_default.sql
 V231__defer_console_update_history_user_fk.sql
 V232__add_registrar_cert_hostname_columns.sql
 V233__add_bsa_tld_table.sql
+V234__add_domain_admin_server_status_table.sql
