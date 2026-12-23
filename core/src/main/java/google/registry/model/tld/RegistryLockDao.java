@@ -174,6 +174,17 @@ public final class RegistryLockDao {
   }
 
   /**
+   * Returns true if any unverified {@link RegistryLock} request for {@code repoId} is still
+   * unexpired at {@code now}.
+   */
+  public static boolean hasUnexpiredPendingLockRequest(String repoId, Instant now) {
+    tm().assertInTransaction();
+    return getOpenLocksByRepoId(repoId, Optional.empty()).stream()
+        .anyMatch(
+            lock -> lock.getLockCompletionTime().isEmpty() && !lock.isLockRequestExpired(now));
+  }
+
+  /**
    * Closes all open {@link RegistryLock} rows (those with a null {@code unlockCompletionTime}) for
    * the given domain repo ID. Verified locks are closed at {@code now} with any pending unlock
    * metadata cleared, and unverified pending lock requests are deleted.

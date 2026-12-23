@@ -116,7 +116,6 @@ public class EppXmlTransformer  {
     return bytes;
   }
 
-  @VisibleForTesting
   public static byte[] marshalInput(EppInput root, ValidationMode validation) throws XmlException {
     return marshal(INPUT_TRANSFORMER, root, validation);
   }
