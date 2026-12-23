@@ -24,16 +24,16 @@ import static google.registry.request.Action.Method.GET;
 import static google.registry.request.Action.Method.POST;
 import static jakarta.servlet.http.HttpServletResponse.SC_INTERNAL_SERVER_ERROR;
 import static java.nio.charset.StandardCharsets.US_ASCII;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.cloud.storage.BlobId;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Ordering;
 import com.google.common.flogger.FluentLogger;
-import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
+import com.google.common.hash.HashingOutputStream;
 import google.registry.bsa.api.BsaCredential;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.gcs.GcsUtils;
@@ -44,20 +44,21 @@ import google.registry.request.auth.Auth;
 import google.registry.util.Clock;
 import jakarta.inject.Inject;
 import jakarta.persistence.TypedQuery;
-import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.io.Writer;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.zip.GZIPOutputStream;
+import okhttp3.ConnectionSpec;
 import okhttp3.Dns;
 import okhttp3.MediaType;
 import okhttp3.MultipartBody;
@@ -65,9 +66,6 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
-import okio.BufferedSink;
-import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 /**
  * Daily action that uploads unavailable domain names on applicable TLDs to BSA.
@@ -89,6 +87,20 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
 
   private static final int BATCH_SIZE = 40000;
 
+  // 8 KiB buffer avoids GZIPOutputStream's 512-byte default when compressing large domain lists.
+  @VisibleForTesting static final int GZIP_BUFFER_SIZE = 8192;
+
+  // Bound outbound HTTP calls so unresponsive peers cannot pin backend worker threads
+  // indefinitely. Connect/read match UrlConnectionServiceModule (write matches read); callTimeout
+  // caps the full multipart upload while leaving ample headroom for large compressed payloads.
+  private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(15);
+  private static final Duration READ_TIMEOUT = Duration.ofSeconds(60);
+  private static final Duration WRITE_TIMEOUT = Duration.ofSeconds(60);
+  private static final Duration CALL_TIMEOUT = Duration.ofMinutes(2);
+
+  private static final ImmutableList<ConnectionSpec> DEFAULT_CONNECTION_SPECS =
+      ImmutableList.of(ConnectionSpec.MODERN_TLS);
+
   Clock clock;
 
   BsaCredential bsaCredential;
@@ -99,6 +111,8 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
 
   String apiUrl;
   Dns dns = Dns.SYSTEM;
+  ImmutableList<ConnectionSpec> connectionSpecs = DEFAULT_CONNECTION_SPECS;
+  Duration callTimeout = CALL_TIMEOUT;
   BsaEmailSender emailSender;
 
   google.registry.request.Response response;
@@ -163,62 +177,59 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
   }
 
   boolean uploadToBsa(ImmutableSortedSet<String> unavailableDomains, Instant runTime) {
+    OkHttpClient client = null;
+    Path tempGzipFile = null;
     try {
-      Hasher sha512Hasher = Hashing.sha512().newHasher();
-      unavailableDomains.stream()
-          .map(name -> name + "\n")
-          .forEachOrdered(line -> sha512Hasher.putString(line, UTF_8));
-      String sha512Hash = sha512Hasher.hash().toString();
+      String authToken = bsaCredential.getAuthToken();
+      tempGzipFile = createTempGzipFile();
+      String sha512Hash = writeGzippedUnavailableDomains(tempGzipFile, unavailableDomains);
+      String gzipFilename = String.format("%s.gz", createFilename(runTime));
+      client = createHttpClient();
 
-      String filename = createFilename(runTime);
-      OkHttpClient client = createHttpClient(dns);
+      RequestBody body =
+          new MultipartBody.Builder()
+              .setType(MultipartBody.FORM)
+              .addFormDataPart(
+                  "zone",
+                  null,
+                  RequestBody.create(
+                      String.format("{\"checkSum\": \"%s\"}", sha512Hash).getBytes(US_ASCII),
+                      MediaType.parse("application/json")))
+              .addFormDataPart(
+                  "file",
+                  gzipFilename,
+                  RequestBody.create(
+                      tempGzipFile.toFile(), MediaType.parse("application/octet-stream")))
+              .build();
 
-      try (InputStream gzippedDomains = gzippedStream(unavailableDomains)) {
-        RequestBody body =
-            new MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart(
-                    "zone",
-                    null,
-                    RequestBody.create(
-                        String.format("{\"checkSum\": \"%s\"}", sha512Hash).getBytes(US_ASCII),
-                        MediaType.parse("application/json")))
-                .addFormDataPart(
-                    "file",
-                    String.format("%s.gz", filename),
-                    new StreamingRequestBody(
-                        gzippedDomains, MediaType.parse("application/octet-stream")))
-                .build();
+      Request request =
+          new Request.Builder()
+              .url(apiUrl)
+              .method("POST", body)
+              .addHeader("Authorization", "Bearer " + authToken)
+              .build();
 
-        Request request =
-            new Request.Builder()
-                .url(apiUrl)
-                .method("POST", body)
-                .addHeader("Authorization", "Bearer " + bsaCredential.getAuthToken())
-                .build();
-
-        logger.atInfo().log(
-            "Uploading unavailable domains list %s to %s with hash %s",
-            filename, apiUrl, sha512Hash);
-        try (Response uploadResponse = client.newCall(request).execute()) {
-          String responseBody =
-              uploadResponse.body() == null ? "(none)" : uploadResponse.body().string();
-          if (!uploadResponse.isSuccessful()) {
-            String sanitizedResponseBody = responseBody.replace('\r', '_').replace('\n', '_');
-            logger.atSevere().log(
-                "Failed to upload unavailable domains to BSA: status code %d from server: %s",
-                uploadResponse.code(), sanitizedResponseBody);
-            response.setStatus(SC_INTERNAL_SERVER_ERROR);
-            response.setPayload(
-                String.format(
-                    "BSA upload failed with status code %d: %s",
-                    uploadResponse.code(), responseBody));
-            return false;
-          }
-          logger.atInfo().log(
-              "Received response with code %s from server: %s",
-              uploadResponse.code(), responseBody);
+      logger.atInfo().log(
+          "Uploading unavailable domains list %s to %s with hash %s",
+          gzipFilename, apiUrl, sha512Hash);
+      try (Response uploadResponse = client.newCall(request).execute()) {
+        String responseBody =
+            uploadResponse.body() == null ? "(none)" : uploadResponse.body().string();
+        String sanitizedResponseBody = responseBody.replace('\r', '_').replace('\n', '_');
+        if (!uploadResponse.isSuccessful()) {
+          logger.atSevere().log(
+              "Failed to upload unavailable domains to BSA: status code %d from server: %s",
+              uploadResponse.code(), sanitizedResponseBody);
+          response.setStatus(SC_INTERNAL_SERVER_ERROR);
+          response.setPayload(
+              String.format(
+                  "BSA upload failed with status code %d: %s",
+                  uploadResponse.code(), responseBody));
+          return false;
         }
+        logger.atInfo().log(
+            "Received response with code %d from server: %s",
+            uploadResponse.code(), sanitizedResponseBody);
       }
       return true;
     } catch (IOException e) {
@@ -226,15 +237,39 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
       response.setStatus(SC_INTERNAL_SERVER_ERROR);
       response.setPayload("Error while attempting to upload to BSA: " + e.getMessage());
       return false;
+    } finally {
+      if (tempGzipFile != null) {
+        try {
+          Files.deleteIfExists(tempGzipFile);
+        } catch (IOException e) {
+          logger.atWarning().withCause(e).log(
+              "Failed to delete temporary BSA upload file %s", tempGzipFile);
+        }
+      }
+      if (client != null) {
+        client.dispatcher().executorService().shutdown();
+        client.connectionPool().evictAll();
+      }
     }
   }
 
   /**
-   * Creates an {@link OkHttpClient} restricted to IPv4 DNS results so uploads egress through the
-   * allowlisted static IPv4 NAT gateway rather than dual-stack IPv6 (b/597378630).
+   * Creates a hardened {@link OkHttpClient}: IPv4-only DNS ensures egress via the allowlisted
+   * static IPv4 NAT gateway rather than dual-stack IPv6; {@link ConnectionSpec#MODERN_TLS} blocks
+   * cleartext HTTP; disabling redirects prevents forwarding Bearer credentials or downgrading
+   * uploads; explicit timeouts bound unresponsive peers (b/597378630, b/598216700).
    */
-  static OkHttpClient createHttpClient(Dns delegateDns) {
-    return new OkHttpClient.Builder().dns(ipv4OnlyDns(delegateDns)).build();
+  OkHttpClient createHttpClient() {
+    return new OkHttpClient.Builder()
+        .dns(ipv4OnlyDns(dns))
+        .connectionSpecs(connectionSpecs)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(CONNECT_TIMEOUT)
+        .readTimeout(READ_TIMEOUT)
+        .writeTimeout(WRITE_TIMEOUT)
+        .callTimeout(callTimeout)
+        .build();
   }
 
   static Dns ipv4OnlyDns(Dns delegate) {
@@ -325,63 +360,30 @@ public class UploadBsaUnavailableDomainsAction implements Runnable {
     return String.format("%s.%s", domainLabel, tld.getTldStr());
   }
 
-  InputStream gzippedStream(ImmutableSortedSet<String> unavailableDomains) throws IOException {
-    PipedInputStream inputStream = new PipedInputStream();
-    PipedOutputStream outputStream = new PipedOutputStream(inputStream);
-
-    new Thread(
-            () -> {
-              try {
-                gzipUnavailableDomains(outputStream, unavailableDomains);
-              } catch (Throwable e) {
-                logger.atSevere().withCause(e).log("Failed to gzip unavailable domains.");
-                try {
-                  // This will cause the next read to throw an IOException.
-                  inputStream.close();
-                } catch (IOException ignore) {
-                  // Won't happen for  `PipedInputStream.close()`
-                }
-              }
-            })
-        .start();
-
-    return inputStream;
+  Path createTempGzipFile() throws IOException {
+    return Files.createTempFile("bsa-unavailable-domains-", ".txt.gz");
   }
 
-  private void gzipUnavailableDomains(
-      PipedOutputStream outputStream, ImmutableSortedSet<String> unavailableDomains)
-      throws IOException {
-    // `GZIPOutputStream` is buffered.
-    try (GZIPOutputStream gzipOutputStream = new GZIPOutputStream(outputStream)) {
+  /**
+   * Writes the gzipped unavailable domains list to {@code targetFile} while computing the SHA-512
+   * digest over the exact compressed bytes written.
+   */
+  private static String writeGzippedUnavailableDomains(
+      Path targetFile, ImmutableSortedSet<String> unavailableDomains) throws IOException {
+    try (OutputStream fileOut = new BufferedOutputStream(Files.newOutputStream(targetFile));
+        HashingOutputStream hashingOut = new HashingOutputStream(Hashing.sha512(), fileOut);
+        GZIPOutputStream gzipOut = new GZIPOutputStream(hashingOut, GZIP_BUFFER_SIZE);
+        Writer writer = new OutputStreamWriter(gzipOut, US_ASCII)) {
       for (String name : unavailableDomains) {
-        var line = name + "\n";
-        gzipOutputStream.write(line.getBytes(US_ASCII));
+        writer.write(name);
+        writer.write('\n');
       }
-    }
-  }
-
-  private static class StreamingRequestBody extends RequestBody {
-    private final BufferedInputStream inputStream;
-    private final MediaType mediaType;
-
-    StreamingRequestBody(InputStream inputStream, MediaType mediaType) {
-      this.inputStream = new BufferedInputStream(inputStream);
-      this.mediaType = mediaType;
-    }
-
-    @Nullable
-    @Override
-    public MediaType contentType() {
-      return mediaType;
-    }
-
-    @Override
-    public void writeTo(@NotNull BufferedSink bufferedSink) throws IOException {
-      byte[] buffer = new byte[2048];
-      int bytesRead;
-      while ((bytesRead = inputStream.read(buffer)) != -1) {
-        bufferedSink.write(buffer, 0, bytesRead);
-      }
+      // Flush buffered characters into gzipOut, then finish the final deflate block and 8-byte
+      // GZIP trailer into hashingOut before computing the digest (try-with-resources closes the
+      // streams only after this block exits).
+      writer.flush();
+      gzipOut.finish();
+      return hashingOut.hash().toString();
     }
   }
 }
