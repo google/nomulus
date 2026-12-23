@@ -18,6 +18,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static google.registry.model.domain.rgp.GracePeriodStatus.AUTO_RENEW;
 import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 import static java.util.function.Predicate.isEqual;
 
@@ -116,6 +117,14 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
       description = "Force a superuser update even on domains that are in pending delete")
   boolean forceInPendingDelete;
 
+  @Parameter(
+      names = {"--force_update_prohibited"},
+      description =
+          "Force a superuser update even on domains that have SERVER_UPDATE_PROHIBITED (requires"
+              + " --superuser, --reason, and --registrar_request; cannot remove registry lock"
+              + " statuses)")
+  boolean forceUpdateProhibited;
+
   @Override
   protected void initMutatingEppToolCommand()
       throws ResourceFlowUtils.ResourceDoesNotExistException {
@@ -143,7 +152,18 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
       clearDsRecords = true;
     }
 
+    if (forceUpdateProhibited) {
+      checkArgument(superuser, "--force_update_prohibited can only be used with --superuser (-u)");
+      checkArgument(
+          reason != null && !reason.isBlank(),
+          "--reason is required when --force_update_prohibited is specified");
+      checkArgumentNotNull(
+          requestedByRegistrar,
+          "--registrar_request is required when --force_update_prohibited is specified");
+    }
+
     ImmutableSet.Builder<String> autorenewGracePeriodWarningDomains = new ImmutableSet.Builder<>();
+    ImmutableSet.Builder<String> forceUpdateProhibitedWarningDomains = new ImmutableSet.Builder<>();
     Instant now = clock.now();
     for (String domainName : domains) {
       Domain domain = ResourceFlowUtils.loadAndVerifyExistence(Domain.class, domainName, now);
@@ -153,10 +173,13 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
             requestedByRegistrar, "--registrar_request is required when --reason is specified");
       }
 
+      boolean hasServerUpdateProhibited =
+          domain.getStatusValues().contains(SERVER_UPDATE_PROHIBITED);
       checkArgument(
-          !domain.getStatusValues().contains(SERVER_UPDATE_PROHIBITED),
+          !hasServerUpdateProhibited || forceUpdateProhibited,
           "The domain '%s' has status SERVER_UPDATE_PROHIBITED. Verify that you are allowed "
-              + "to make updates, and if so, use the unlock_domain command to enable updates.",
+              + "to make updates, and if so, pass -u --force_update_prohibited with --reason and "
+              + "--registrar_request, or use the unlock_domain command to enable updates.",
           domainName);
       checkArgument(
           !domain.getStatusValues().contains(PENDING_DELETE) || forceInPendingDelete,
@@ -226,6 +249,7 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
         }
       }
 
+      ImmutableSortedSet<StatusValue> statusesToRemove = ImmutableSortedSet.of();
       if (!statuses.isEmpty()) {
         ImmutableSortedSet<StatusValue> current =
             ImmutableSortedSet.copyOf(domain.getStatusValues());
@@ -233,15 +257,10 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
             statuses.stream().map(StatusValue::fromXmlName).collect(ImmutableSet.toImmutableSet());
         ImmutableSortedSet<StatusValue> toAdd =
             ImmutableSortedSet.copyOf(Sets.difference(target, current));
-        ImmutableSortedSet<StatusValue> toRemove =
-            ImmutableSortedSet.copyOf(Sets.difference(current, target));
+        statusesToRemove = ImmutableSortedSet.copyOf(Sets.difference(current, target));
         if (!toAdd.isEmpty()) {
           addBuilder.setStatusValues(toAdd);
           hasAdd = true;
-        }
-        if (!toRemove.isEmpty()) {
-          removeBuilder.setStatusValues(toRemove);
-          hasRemove = true;
         }
       } else {
         if (!addStatuses.isEmpty()) {
@@ -252,12 +271,30 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
           hasAdd = true;
         }
         if (!removeStatuses.isEmpty()) {
-          removeBuilder.setStatusValues(
+          statusesToRemove =
               removeStatuses.stream()
                   .map(StatusValue::fromXmlName)
-                  .collect(ImmutableSortedSet.toImmutableSortedSet(Comparator.naturalOrder())));
-          hasRemove = true;
+                  .collect(ImmutableSortedSet.toImmutableSortedSet(Comparator.naturalOrder()));
         }
+      }
+      if (!statusesToRemove.isEmpty()) {
+        if (forceUpdateProhibited) {
+          ImmutableSet<StatusValue> disallowedRemovals =
+              Sets.intersection(statusesToRemove, REGISTRY_LOCK_STATUSES).immutableCopy();
+          checkArgument(
+              disallowedRemovals.isEmpty(),
+              "Cannot remove registry lock statuses (%s) with --force_update_prohibited on domain"
+                  + " '%s'. %s, or use unlock_domain or update_server_locks to remove server"
+                  + " locks.",
+              disallowedRemovals,
+              domainName,
+              !statuses.isEmpty()
+                  ? "Use --add_statuses/--remove_statuses to preserve existing locks (or include"
+                      + " them in --statuses)"
+                  : "Limit --remove_statuses to non-lock statuses");
+        }
+        removeBuilder.setStatusValues(statusesToRemove);
+        hasRemove = true;
       }
 
       if (hasAdd) {
@@ -292,6 +329,9 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
       }
 
       if (hasAdd || hasRemove || hasChange || secDnsUpdate != null || autorenews != null) {
+        if (forceUpdateProhibited && hasServerUpdateProhibited) {
+          forceUpdateProhibitedWarningDomains.add(domainName);
+        }
         addEppInput(
             clientId,
             EppInput.create(
@@ -304,6 +344,13 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
         logger.atInfo().log(
             "Skipping domain '%s' because there are no changes to make.", domainName);
       }
+    }
+
+    ImmutableSet<String> forcedDomains = forceUpdateProhibitedWarningDomains.build();
+    if (!forcedDomains.isEmpty()) {
+      logger.atWarning().log(
+          "Overriding SERVER_UPDATE_PROHIBITED with --force_update_prohibited on domain(s): %s",
+          String.join(", ", forcedDomains));
     }
 
     ImmutableSet<String> domainsToWarn = autorenewGracePeriodWarningDomains.build();

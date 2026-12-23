@@ -17,6 +17,9 @@ package google.registry.tools;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.domain.rgp.GracePeriodStatus.AUTO_RENEW;
 import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
+import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
+import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
+import static google.registry.model.eppcommon.StatusValue.SERVER_TRANSFER_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_CREATE;
 import static google.registry.testing.DatabaseHelper.createTld;
@@ -337,6 +340,210 @@ class UpdateDomainCommandTest extends EppToolCommandTestCase<UpdateDomainCommand
         "--force_in_pending_delete",
         "example.tld");
     eppVerifier.expectSuperuser().verifySent("domain_update_add_nameserver.xml");
+  }
+
+  @Test
+  void testSuccess_canUpdateServerUpdateProhibitedDomain_whenSuperuserPassesOverrideFlag()
+      throws Exception {
+    Host host1 = persistActiveHost("ns1.zdns.google");
+    persistActiveHost("ns2.zdns.google");
+    persistResource(
+        domain
+            .asBuilder()
+            .setNameservers(host1.createVKey())
+            .setStatusValues(ImmutableSet.of(SERVER_UPDATE_PROHIBITED))
+            .build());
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--add_nameservers=ns2.zdns.google",
+        "--superuser",
+        "--force_update_prohibited",
+        "--reason=Testing domain update",
+        "--registrar_request=false",
+        "example.tld");
+    eppVerifier
+        .expectSuperuser()
+        .verifySent(
+            "domain_update_add_nameserver_metadata.xml",
+            ImmutableMap.of("REQUESTED_BY_REGISTRAR", "false"));
+    assertLogMessage(
+        logHandler,
+        Level.WARNING,
+        "Overriding SERVER_UPDATE_PROHIBITED with --force_update_prohibited on domain(s):"
+            + " example.tld");
+  }
+
+  @Test
+  void testSuccess_forceUpdateProhibited_noChangesSkipsWarning() throws Exception {
+    Host host1 = persistActiveHost("ns1.zdns.google");
+    persistResource(
+        domain
+            .asBuilder()
+            .setNameservers(host1.createVKey())
+            .setStatusValues(ImmutableSet.of(SERVER_UPDATE_PROHIBITED))
+            .build());
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--nameservers=ns1.zdns.google",
+        "--superuser",
+        "--force_update_prohibited",
+        "--reason=Testing domain update",
+        "--registrar_request=false",
+        "example.tld");
+    assertLogMessage(
+        logHandler,
+        Level.INFO,
+        "Skipping domain 'example.tld' because there are no changes to make.");
+    assertNoLogMessage(logHandler, Level.WARNING, "Overriding SERVER_UPDATE_PROHIBITED");
+  }
+
+  @Test
+  void testSuccess_forceUpdateProhibited_canRemoveNonLockServerStatus() throws Exception {
+    persistResource(
+        domain
+            .asBuilder()
+            .setStatusValues(
+                ImmutableSet.of(
+                    SERVER_DELETE_PROHIBITED,
+                    SERVER_HOLD,
+                    SERVER_TRANSFER_PROHIBITED,
+                    SERVER_UPDATE_PROHIBITED))
+            .build());
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--remove_statuses=serverHold",
+        "--superuser",
+        "--force_update_prohibited",
+        "--reason=Testing domain update",
+        "--registrar_request=false",
+        "example.tld");
+    eppVerifier.expectSuperuser().verifySent("domain_update_remove_server_hold_metadata.xml");
+  }
+
+  @Test
+  void testFailure_forceUpdateProhibited_requiresSuperuser() {
+    persistResource(
+        domain.asBuilder().setStatusValues(ImmutableSet.of(SERVER_UPDATE_PROHIBITED)).build());
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    runCommandForced(
+                        "--client=NewRegistrar",
+                        "--add_nameservers=ns2.zdns.google",
+                        "--force_update_prohibited",
+                        "--reason=Testing",
+                        "--registrar_request=false",
+                        "example.tld")))
+        .hasMessageThat()
+        .isEqualTo("--force_update_prohibited can only be used with --superuser (-u)");
+  }
+
+  @Test
+  void testFailure_forceUpdateProhibited_requiresNonBlankReason() {
+    persistResource(
+        domain.asBuilder().setStatusValues(ImmutableSet.of(SERVER_UPDATE_PROHIBITED)).build());
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    runCommandForced(
+                        "--client=NewRegistrar",
+                        "--add_nameservers=ns2.zdns.google",
+                        "--superuser",
+                        "--force_update_prohibited",
+                        "--reason=   ",
+                        "--registrar_request=false",
+                        "example.tld")))
+        .hasMessageThat()
+        .isEqualTo("--reason is required when --force_update_prohibited is specified");
+  }
+
+  @Test
+  void testFailure_forceUpdateProhibited_requiresRegistrarRequest() {
+    persistResource(
+        domain.asBuilder().setStatusValues(ImmutableSet.of(SERVER_UPDATE_PROHIBITED)).build());
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    runCommandForced(
+                        "--client=NewRegistrar",
+                        "--add_nameservers=ns2.zdns.google",
+                        "--superuser",
+                        "--force_update_prohibited",
+                        "--reason=Testing",
+                        "example.tld")))
+        .hasMessageThat()
+        .isEqualTo("--registrar_request is required when --force_update_prohibited is specified");
+  }
+
+  @Test
+  void testFailure_forceUpdateProhibited_cannotRemoveRegistryLockStatusesViaRemoveFlag() {
+    persistResource(
+        domain
+            .asBuilder()
+            .setStatusValues(
+                ImmutableSet.of(
+                    SERVER_DELETE_PROHIBITED, SERVER_TRANSFER_PROHIBITED, SERVER_UPDATE_PROHIBITED))
+            .build());
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    runCommandForced(
+                        "--client=NewRegistrar",
+                        "--remove_statuses=serverDeleteProhibited",
+                        "--superuser",
+                        "--force_update_prohibited",
+                        "--reason=Testing",
+                        "--registrar_request=false",
+                        "example.tld")))
+        .hasMessageThat()
+        .isEqualTo(
+            "Cannot remove registry lock statuses ([SERVER_DELETE_PROHIBITED]) with"
+                + " --force_update_prohibited on domain 'example.tld'. Limit --remove_statuses to"
+                + " non-lock statuses, or use unlock_domain or update_server_locks to remove"
+                + " server locks.");
+  }
+
+  @Test
+  void testFailure_forceUpdateProhibited_cannotRemoveRegistryLockStatusesViaStatusesFlag() {
+    persistResource(
+        domain
+            .asBuilder()
+            .setStatusValues(
+                ImmutableSet.of(
+                    SERVER_DELETE_PROHIBITED, SERVER_TRANSFER_PROHIBITED, SERVER_UPDATE_PROHIBITED))
+            .build());
+
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    runCommandForced(
+                        "--client=NewRegistrar",
+                        "--statuses=serverHold",
+                        "--superuser",
+                        "--force_update_prohibited",
+                        "--reason=Testing",
+                        "--registrar_request=false",
+                        "example.tld")))
+        .hasMessageThat()
+        .isEqualTo(
+            "Cannot remove registry lock statuses ([SERVER_DELETE_PROHIBITED,"
+                + " SERVER_TRANSFER_PROHIBITED, SERVER_UPDATE_PROHIBITED]) with"
+                + " --force_update_prohibited on domain 'example.tld'. Use"
+                + " --add_statuses/--remove_statuses to preserve existing locks (or include them"
+                + " in --statuses), or use unlock_domain or update_server_locks to remove server"
+                + " locks.");
   }
 
   @Test
