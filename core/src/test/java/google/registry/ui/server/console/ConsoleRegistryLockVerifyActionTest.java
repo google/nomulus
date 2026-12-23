@@ -17,6 +17,7 @@ package google.registry.ui.server.console;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
+import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.SqlHelper.saveRegistryLock;
@@ -39,6 +40,7 @@ import google.registry.tools.DomainLockUtils;
 import google.registry.util.StringGenerator;
 import jakarta.servlet.http.HttpServletResponse;
 import java.time.Duration;
+import java.time.Instant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +48,7 @@ import org.junit.jupiter.api.Test;
 public class ConsoleRegistryLockVerifyActionTest extends ConsoleActionBaseTestCase {
 
   private static final String DEFAULT_CODE = "123456789ABCDEFGHJKLMNPQRSTUUUUU";
+  private static final Instant DEFAULT_TIME = Instant.parse("2024-04-15T00:00:00.000Z");
   private Domain defaultDomain;
   private User user;
 
@@ -194,6 +197,69 @@ public class ConsoleRegistryLockVerifyActionTest extends ConsoleActionBaseTestCa
             "User user@theregistrar.com does not have registry lock permission on registrar"
                 + " TheRegistrar");
     assertThat(loadByEntity(defaultDomain).getStatusValues()).containsExactly(StatusValue.INACTIVE);
+  }
+
+  @Test
+  void testFailure_lock_registrarDisallowedAfterRequest() {
+    saveRegistryLock(createDefaultLockBuilder().build());
+    persistResource(
+        loadRegistrar("TheRegistrar").asBuilder().setRegistryLockAllowed(false).build());
+    assertBadRequest("Registry lock not allowed for registrar TheRegistrar");
+    assertThat(loadByEntity(defaultDomain).getStatusValues()).containsExactly(StatusValue.INACTIVE);
+  }
+
+  @Test
+  void testFailure_lock_serverHoldAddedAfterRequest() {
+    saveRegistryLock(createDefaultLockBuilder().build());
+    persistResource(defaultDomain.asBuilder().addStatusValue(StatusValue.SERVER_HOLD).build());
+    assertBadRequest("Domain example.test cannot be locked while server statuses are present");
+    assertThat(loadByEntity(defaultDomain).getStatusValues())
+        .containsExactly(StatusValue.INACTIVE, StatusValue.SERVER_HOLD);
+  }
+
+  @Test
+  void testFailure_unlock_serverHoldAddedAfterRequest() {
+    persistResource(
+        defaultDomain
+            .asBuilder()
+            .setStatusValues(REGISTRY_LOCK_STATUSES)
+            .addStatusValue(StatusValue.SERVER_HOLD)
+            .build());
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setLockCompletionTime(DEFAULT_TIME)
+            .setUnlockRequestTime(DEFAULT_TIME)
+            .build());
+    assertBadRequest("Domain example.test cannot be unlocked while server statuses are present");
+    assertThat(loadByEntity(defaultDomain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testFailure_lock_closedPendingLock() {
+    saveRegistryLock(createDefaultLockBuilder().setUnlockCompletionTime(DEFAULT_TIME).build());
+    assertBadRequest("Lock/unlock with code 123456789ABCDEFGHJKLMNPQRSTUUUUU is already completed");
+    assertThat(loadByEntity(defaultDomain).getStatusValues()).containsExactly(StatusValue.INACTIVE);
+  }
+
+  @Test
+  void testFailure_lock_supersededByNewerLock() {
+    saveRegistryLock(createDefaultLockBuilder().build());
+    clock.advanceOneMilli();
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setVerificationCode("999999999ABCDEFGHJKLMNPQRSTUUUUU")
+            .isSuperuser(true)
+            .build());
+    assertBadRequest(
+        "The pending lock on example.test has been superseded; please request a new lock");
+    assertThat(loadByEntity(defaultDomain).getStatusValues()).containsExactly(StatusValue.INACTIVE);
+  }
+
+  private void assertBadRequest(String expectedMessage) {
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_BAD_REQUEST);
+    assertThat(response.getPayload()).isEqualTo(expectedMessage);
   }
 
   private RegistryLock.Builder createDefaultLockBuilder() {
