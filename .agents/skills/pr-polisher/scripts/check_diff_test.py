@@ -341,6 +341,70 @@ public final class FakeModule {
             check_diff.errors_found = prev_errors
             check_diff.warnings_found = prev_warnings
 
+    def test_check_diff_anti_patterns_exempts_system_print_in_cli_tools_only(self):
+        out_println = "System." + "out.println"
+        err_printf = "System." + "err.printf"
+        stack_trace = ".printStack" + "Trace()"
+        allowed_diff = (
+            "+++ b/core/src/main/java/google/registry/tools/FooCommand.java\n"
+            f'+    {out_println}("ok");\n'
+            f'+    {err_printf}("warn %s%n", msg);\n'
+            "+++ b/core/src/main/java/google/registry/tools/javascrap/BarCommand.java\n"
+            f'+    {out_println}("ok");\n'
+            f'+    {err_printf}("warn %s%n", msg);\n'
+            "+++ b/core/src/nonprod/java/google/registry/tools/BazCommand.java\n"
+            f'+    {out_println}("ok");\n'
+            f'+    {err_printf}("warn %s%n", msg);\n'
+            "+++ b/core/src/main/java/google/registry/tools/RegistryCli.java\n"
+            f'+    {out_println}("ok");\n'
+            "+++ b/core/src/main/java/google/registry/tools/ForwardingServerReceiver.java\n"
+            f'+    {out_println}("ok");\n'
+            "+++ b/core/src/main/java/google/registry/tools/CreateCdnsTld.java\n"
+            f'+    {out_println}("ok");\n'
+        )
+        flagged_diff = (
+            "+++ b/core/src/main/java/google/registry/tools/DomainLockUtils.java\n"
+            f'+    {out_println}("nope");\n'
+            "+++ b/core/src/main/java/google/registry/tools/params/DateParameter.java\n"
+            f'+    {out_println}("nope");\n'
+            "+++ b/core/src/main/java/google/registry/tools/server/FooAction.java\n"
+            f'+    {out_println}("nope");\n'
+            "+++ b/core/src/main/java/google/registry/flows/BarFlow.java\n"
+            f'+    {out_println}("nope");\n'
+            "+++ b/core/src/main/java/google/registry/tools/FooCommand.java\n"
+            f"+    e{stack_trace};\n"
+        )
+        prev_errors = check_diff.errors_found
+        prev_warnings = check_diff.warnings_found
+        buf = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", buf):
+                check_diff.check_diff_anti_patterns(allowed_diff)
+                self.assertEqual(check_diff.errors_found, prev_errors)
+                check_diff.check_diff_anti_patterns(flagged_diff)
+            self.assertEqual(check_diff.errors_found, prev_errors + 5)
+            self.assertEqual(check_diff.warnings_found, prev_warnings)
+            output = buf.getvalue()
+            self.assertIn(
+                "[core/src/main/java/google/registry/tools/DomainLockUtils.java]", output
+            )
+            self.assertIn(
+                "[core/src/main/java/google/registry/tools/params/DateParameter.java]", output
+            )
+            self.assertIn(
+                "[core/src/main/java/google/registry/tools/server/FooAction.java]", output
+            )
+            self.assertIn("[core/src/main/java/google/registry/flows/BarFlow.java]", output)
+            self.assertIn("[core/src/main/java/google/registry/tools/FooCommand.java]", output)
+            self.assertNotIn("BarCommand.java", output)
+            self.assertNotIn("BazCommand.java", output)
+            self.assertNotIn("RegistryCli.java", output)
+            self.assertNotIn("ForwardingServerReceiver.java", output)
+            self.assertNotIn("CreateCdnsTld.java", output)
+        finally:
+            check_diff.errors_found = prev_errors
+            check_diff.warnings_found = prev_warnings
+
     def test_check_missing_tests_warns_on_console_ts_without_spec(self):
         prev_warnings = check_diff.warnings_found
         buf = io.StringIO()
