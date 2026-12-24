@@ -102,16 +102,18 @@ public class FlowRunner {
           () -> {
             try {
               stopwatch.tick("Running the flow in transaction.");
-              EppOutput output = EppOutput.create(flowProvider.get().run());
+              Flow flow = flowProvider.get();
+              EppOutput output = EppOutput.create(flow.run());
               stopwatch.tick("Completed the flow in transaction.");
               if (isDryRun) {
                 throw new DryRunException(output);
               }
-              if (flowClass.equals(LoginFlow.class)) {
-                // In LoginFlow, registrarId isn't known until after the flow executes, so save
-                // it then.
+              if (flow instanceof LoginFlow loginFlow) {
+                // In LoginFlow, registrarId and auth mechanism aren't known until after the flow
+                // executes, so save them then.
                 stopwatch.tick("Login flow started setting registrar id.");
                 eppMetricBuilder.setRegistrarId(sessionMetadata.getRegistrarId());
+                eppMetricBuilder.setCertAuthMechanism(loginFlow.getCertAuthMechanism());
                 stopwatch.tick("Login flow finished setting registrar id.");
               }
               return output;

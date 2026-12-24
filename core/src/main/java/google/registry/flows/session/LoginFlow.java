@@ -34,6 +34,7 @@ import google.registry.flows.FlowModule.RegistrarId;
 import google.registry.flows.FlowUtils.GenericXmlSyntaxErrorException;
 import google.registry.flows.MutatingFlow;
 import google.registry.flows.SessionMetadata;
+import google.registry.flows.TlsCredentials;
 import google.registry.flows.TlsCredentials.BadRegistrarCertificateException;
 import google.registry.flows.TlsCredentials.BadRegistrarIpAddressException;
 import google.registry.flows.TlsCredentials.MissingRegistrarCertificateException;
@@ -50,6 +51,7 @@ import google.registry.model.eppinput.EppInput.Options;
 import google.registry.model.eppinput.EppInput.Services;
 import google.registry.model.eppoutput.EppResponse;
 import google.registry.model.registrar.Registrar;
+import google.registry.monitoring.whitebox.EppMetric.CertificateAuthMechanism;
 import google.registry.util.PasswordUtils;
 import google.registry.util.StopwatchLogger;
 import jakarta.inject.Inject;
@@ -90,7 +92,17 @@ public class LoginFlow implements MutatingFlow {
   @Inject @RegistrarId String registrarId;
   @Inject EppResponse.Builder responseBuilder;
 
+  private Optional<CertificateAuthMechanism> certAuthMechanism = Optional.empty();
+
   @Inject LoginFlow() {}
+
+  /**
+   * Returns the client certificate authentication mechanism used once this login flow succeeds, or
+   * empty if certificate authentication was not used or the login did not succeed.
+   */
+  public Optional<CertificateAuthMechanism> getCertAuthMechanism() {
+    return certAuthMechanism;
+  }
 
   /** Run the flow and log errors. */
   @Override
@@ -144,8 +156,16 @@ public class LoginFlow implements MutatingFlow {
     }
     stopwatch.tick("LoginFlow loadByRegistrarIdCached");
     // AuthenticationErrorExceptions will propagate up through here.
+    Optional<CertificateAuthMechanism> validatedAuthMechanism = Optional.empty();
     try {
-      credentials.validate(registrar.get(), login.getPassword());
+      // Extract the certificate auth mechanism only for TlsCredentials so the transport-agnostic
+      // TransportCredentials.validate(...) interface stays decoupled from TLS details.
+      if (credentials instanceof TlsCredentials tlsCredentials) {
+        validatedAuthMechanism =
+            tlsCredentials.validateAndGetAuthMechanism(registrar.get(), login.getPassword());
+      } else {
+        credentials.validate(registrar.get(), login.getPassword());
+      }
     } catch (AuthenticationErrorException e) {
       sessionMetadata.incrementFailedLoginAttempts();
       if (sessionMetadata.getFailedLoginAttempts() > MAX_FAILED_LOGIN_ATTEMPTS_PER_CONNECTION) {
@@ -183,6 +203,7 @@ public class LoginFlow implements MutatingFlow {
     }
 
     // We are in!
+    this.certAuthMechanism = validatedAuthMechanism;
     sessionMetadata.resetFailedLoginAttempts();
     stopwatch.tick("LoginFlow resetFailedLoginAttempts");
     sessionMetadata.setRegistrarId(login.getClientId());
