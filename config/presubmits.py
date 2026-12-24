@@ -212,6 +212,20 @@ PRESUBMITS = {
         {"SafeBrowsingTransforms.java"},
     ):
         "Do not use Joda-Time. Use java.time instead.",
+    PresubmitCheck(
+        r".*(?<![.\w])(?:org\.junit\.(?!jupiter\b|platform\b)|junit\.framework\.).*",
+        "java",
+        {
+            # Legacy IDE-only suites excluded from Gradle test runs in
+            # core/build.gradle ("**/*TestSuite.*").
+            "RdeTestSuite.java",
+            "TmchTestSuite.java",
+        },
+    ):
+        "Do not use JUnit 4/3 APIs (org.junit.* or junit.framework.*). "
+        "Nomulus runs tests on JUnit Platform without junit-vintage-engine, "
+        "so JUnit 4 @Test methods are silently skipped. Use JUnit 5 "
+        "(org.junit.jupiter.*) instead.",
 }
 
 # Note that this regex only works for one kind of Flyway file.  If we want to
@@ -299,6 +313,14 @@ def verify_flyway_index():
   return not success
 
 
+def verify_presubmit_scripts():
+  """Runs unit tests for config/presubmits.py."""
+  result = subprocess.run(
+      [sys.executable, 'config/presubmits_test.py'], check=False
+  )
+  return result.returncode != 0
+
+
 def verify_release_scripts():
   """Runs unit tests for release preparation shell scripts."""
   result = subprocess.run(
@@ -342,6 +364,7 @@ if __name__ == "__main__":
   # index is up-to-date.  It's quicker to do it here than in the unit tests:
   # when we put it here it fails fast before all of the tests are run.
   failed |= verify_flyway_index()
+  failed |= verify_presubmit_scripts()
   failed |= verify_release_scripts()
   failed |= verify_agent_scripts()
 

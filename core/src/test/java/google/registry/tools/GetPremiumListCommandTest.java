@@ -15,7 +15,7 @@
 package google.registry.tools;
 
 import static google.registry.testing.DatabaseHelper.createTld;
-import static org.junit.Assert.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.beust.jcommander.ParameterException;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,20 +25,20 @@ public class GetPremiumListCommandTest extends CommandTestCase<GetPremiumListCom
 
   private static final String BASE_LIST_CONTENTS =
       """
-          tld:
-          aluminum,USD 11.00
-          brass,USD 20.00
-          copper,USD 15.00
-          diamond,USD 1000000.00
-          gold,USD 24317.00
-          iridium,USD 13117.00
-          palladium,USD 877.00
-          platinum,USD 87741.00
-          rhodium,USD 88415.00
-          rich,USD 100.00
-          richer,USD 1000.00
-          silver,USD 588.00
-          """;
+      tld:
+      aluminum,USD 11.00
+      brass,USD 20.00
+      copper,USD 15.00
+      diamond,USD 1000000.00
+      gold,USD 24317.00
+      iridium,USD 13117.00
+      palladium,USD 877.00
+      platinum,USD 87741.00
+      rhodium,USD 88415.00
+      rich,USD 100.00
+      richer,USD 1000.00
+      silver,USD 588.00
+      """;
 
   @BeforeEach
   void beforeEach() {
