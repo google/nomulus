@@ -147,11 +147,26 @@ task checkFormatting(type: Exec) {
   commandLine 'sh', '-c', 'npm run prettify:check'
 }
 
+task checkLint(type: Exec) {
+  workingDir "${consoleDir}/"
+  inputs.dir("${consoleDir}/src")
+  inputs.files(consoleSourceInputs)
+  inputs.files(
+    "${consoleDir}/eslint.config.js",
+    "${consoleDir}/tsconfig.spec.json",
+  )
+  outputs.upToDateWhen { true }
+  commandLine 'sh', '-c', 'npm run lint'
+}
+
 tasks.buildConsoleWebapp.dependsOn(tasks.npmInstallDeps)
 tasks.runConsoleWebappUnitTests.dependsOn(tasks.npmInstallDeps)
 tasks.applyFormatting.dependsOn(tasks.npmInstallDeps)
 tasks.checkFormatting.dependsOn(tasks.npmInstallDeps)
+tasks.checkLint.dependsOn(tasks.npmInstallDeps)
 tasks.test.dependsOn(tasks.runConsoleWebappUnitTests)
+tasks.test.dependsOn(tasks.checkLint)
+tasks.check.dependsOn(tasks.checkLint)
 tasks.build.dependsOn(tasks.checkFormatting)
 tasks.build.dependsOn(tasks.runConsoleWebappUnitTests)
 tasks.build.dependsOn(tasks.buildConsoleForAll)
