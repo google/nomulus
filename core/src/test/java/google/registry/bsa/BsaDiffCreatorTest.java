@@ -16,7 +16,7 @@ package google.registry.bsa;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.bsa.BsaDiffCreator.ORDER_ID_SENTINEL;
-import static org.junit.Assert.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
