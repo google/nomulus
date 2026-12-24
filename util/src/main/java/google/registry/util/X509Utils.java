@@ -249,6 +249,43 @@ public final class X509Utils {
   }
 
   /**
+   * Loads one or more ASCII-armored X.509 certificates (for example, a leaf certificate followed by
+   * intermediate CA certificates) in file order.
+   *
+   * @throws CertificateParsingException if parsing fails or no X.509 certificates are found
+   */
+  public static ImmutableList<X509Certificate> loadCertificateChain(InputStream input)
+      throws CertificateParsingException {
+    try {
+      ImmutableList<X509Certificate> certs =
+          CertificateFactory.getInstance("X.509").generateCertificates(input).stream()
+              .filter(X509Certificate.class::isInstance)
+              .map(X509Certificate.class::cast)
+              .collect(toImmutableList());
+      if (certs.isEmpty()) {
+        throw new CertificateParsingException("No X509Certificate found.");
+      }
+      return certs;
+    } catch (CertificateException e) { // CertificateParsingException by specification.
+      throwIfInstanceOf(e, CertificateParsingException.class);
+      throw new CertificateParsingException(e);
+    }
+  }
+
+  /**
+   * Loads one or more ASCII-armored X.509 certificates from {@code certPath} in file order.
+   *
+   * @throws CertificateParsingException if parsing fails or no X.509 certificates are found
+   * @throws IOException on file system errors
+   */
+  public static ImmutableList<X509Certificate> loadCertificateChain(Path certPath)
+      throws CertificateParsingException, IOException {
+    try (InputStream input = Files.newInputStream(certPath)) {
+      return loadCertificateChain(input);
+    }
+  }
+
+  /**
    * Loads an ASCII-armored X.509 certificate revocation list (CRL).
    *
    * @throws CRLException on parsing errors.
@@ -357,7 +394,7 @@ public final class X509Utils {
    * revocation explicitly disabled, bounded path length, and intermediate EKU + SHA-1 enforcement.
    */
   @VisibleForTesting
-  static X509TrustManager createPkixTrustManager(Collection<X509Certificate> trustedRoots) {
+  public static X509TrustManager createPkixTrustManager(Collection<X509Certificate> trustedRoots) {
     checkNotNull(trustedRoots, "trustedRoots");
     try {
       ImmutableSet<TrustAnchor> trustAnchors =

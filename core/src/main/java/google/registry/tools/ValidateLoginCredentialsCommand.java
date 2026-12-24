@@ -18,26 +18,41 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static google.registry.util.PreconditionsUtils.checkArgumentPresent;
+import static google.registry.util.X509Utils.extractHostnames;
+import static google.registry.util.X509Utils.formatHostnamesHeader;
 import static google.registry.util.X509Utils.getCertificateHash;
-import static google.registry.util.X509Utils.loadCertificate;
+import static google.registry.util.X509Utils.loadCertificateChain;
+import static google.registry.util.X509Utils.sanitizeForLog;
+import static google.registry.util.X509Utils.validateCertificateChain;
 
 import com.beust.jcommander.Parameter;
 import com.beust.jcommander.Parameters;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.flogger.FluentLogger;
 import com.google.common.net.InetAddresses;
 import google.registry.flows.TlsCredentials;
 import google.registry.flows.certs.CertificateChecker;
 import google.registry.model.registrar.Registrar;
 import google.registry.tools.params.PathParameter;
 import google.registry.util.Clock;
+import google.registry.util.X509Utils;
+import google.registry.util.X509Utils.CertificateChainValidationResult;
 import jakarta.inject.Inject;
 import java.nio.file.Path;
+import java.security.cert.X509Certificate;
 import java.util.Optional;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
+import javax.net.ssl.X509TrustManager;
 
 /** A command to test registrar login credentials. */
 @Parameters(separators = " =", commandDescription = "Test registrar login credentials")
 final class ValidateLoginCredentialsCommand implements Command {
+
+  private static final FluentLogger logger = FluentLogger.forEnclosingClass();
+  private static final int MAX_LOGGED_FAILURE_REASON_LENGTH = 512;
 
   @Parameter(
       names = {"-c", "--client"},
@@ -54,14 +69,18 @@ final class ValidateLoginCredentialsCommand implements Command {
   @Nullable
   @Parameter(
       names = {"-f", "--cert_file"},
-      description = "File containing the client certificate",
+      description =
+          "File containing the client certificate (or PEM certificate chain with leaf first,"
+              + " required for hostname-based auth)",
       validateWith = PathParameter.InputFile.class)
   private Path clientCertificatePath;
 
   @Nullable
   @Parameter(
       names = {"-h", "--cert_hash"},
-      description = "Hash of the client certificate.")
+      description =
+          "Hash of the client certificate (supports pinned fingerprint auth only; use --cert_file"
+              + " for hostname-based auth).")
   private String clientCertificateHash;
 
   @Nullable
@@ -73,24 +92,46 @@ final class ValidateLoginCredentialsCommand implements Command {
   @Inject CertificateChecker certificateChecker;
   @Inject Clock clock;
 
+  @VisibleForTesting
+  Supplier<X509TrustManager> trustManagerSupplier = X509Utils::getDefaultTrustManager;
+
   @Override
   public void run() throws Exception {
     checkArgument(
         clientCertificatePath == null || isNullOrEmpty(clientCertificateHash),
         "Can't specify both --cert_hash and --cert_file");
+    String certHash = clientCertificateHash;
+    boolean chainValidated = false;
+    ImmutableSet<String> hostnames = ImmutableSet.of();
     if (clientCertificatePath != null) {
-      clientCertificateHash = getCertificateHash(loadCertificate(clientCertificatePath));
+      ImmutableList<X509Certificate> certChain = loadCertificateChain(clientCertificatePath);
+      X509Certificate leafCert = certChain.getFirst();
+      certHash = getCertificateHash(leafCert);
+      CertificateChainValidationResult validationResult =
+          validateCertificateChain(
+              certChain.toArray(new X509Certificate[0]), trustManagerSupplier.get());
+      chainValidated = validationResult.valid();
+      if (chainValidated) {
+        hostnames =
+            formatHostnamesHeader(extractHostnames(leafCert), certHash)
+                .map(X509Utils::parseHostnamesHeader)
+                .orElseGet(ImmutableSet::of);
+      } else {
+        logger.atInfo().log(
+            "Client certificate chain validation failed: %s",
+            sanitizeForLog(
+                validationResult.failureReason().orElse("unknown"),
+                MAX_LOGGED_FAILURE_REASON_LENGTH));
+      }
     }
     Registrar registrar =
         checkArgumentPresent(
             Registrar.loadByRegistrarId(clientId), "Registrar %s not found", clientId);
     new TlsCredentials(
             true,
-            Optional.ofNullable(clientCertificateHash),
-            // TODO(b/594979720): Validate certificate chain and extract SAN hostnames from
-            // --cert_file.
-            /* clientCertificateChainValidated= */ false,
-            ImmutableSet.of(),
+            Optional.ofNullable(certHash),
+            chainValidated,
+            hostnames,
             Optional.ofNullable(InetAddresses.forString(clientIpAddress)),
             certificateChecker,
             clock)
