@@ -15,8 +15,12 @@
 package google.registry.batch;
 
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.model.common.FeatureFlag.FeatureName.ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH;
+import static google.registry.model.common.FeatureFlag.FeatureStatus.ACTIVE;
+import static google.registry.model.common.FeatureFlag.FeatureStatus.INACTIVE;
 import static google.registry.persistence.transaction.JpaTransactionManagerExtension.makeRegistrar1;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
+import static google.registry.testing.DatabaseHelper.persistFeatureFlag;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DatabaseHelper.persistResources;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
@@ -25,6 +29,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -655,6 +662,112 @@ class SendExpiringCertificateNotificationEmailActionTest {
     assertThat(response.getStatus()).isEqualTo(SC_OK);
     assertThat(response.getPayload())
         .isEqualTo("Done. Sent 5 expiring certificate notification emails in total.");
+  }
+
+  @Test
+  void getRegistrarsWithExpiringCertificates_skipsRegistrarsOnHostnameAuth() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    X509Certificate expiringCert =
+        SelfSignedCaCertificate.create(
+                "www.example.tld",
+                Instant.parse("2020-09-02T00:00:00Z"),
+                Instant.parse("2021-06-01T00:00:00Z"))
+            .cert();
+    persistResource(
+        createRegistrar("hostnameReg", "Hostname Registrar", expiringCert, expiringCert)
+            .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.hostname.example"))
+            .build());
+    Registrar pinnedOnly =
+        persistResource(
+            createRegistrar("pinnedReg", "Pinned Registrar", expiringCert, null).build());
+
+    ImmutableList<RegistrarInfo> results = action.getRegistrarsWithExpiringCertificates();
+    assertThat(results).hasSize(1);
+    assertThat(results.getFirst().registrar().getRegistrarId())
+        .isEqualTo(pinnedOnly.getRegistrarId());
+  }
+
+  @Test
+  void getRegistrarsWithExpiringCertificates_includesRegistrarsWithHostnamesWhenFlagInactive()
+      throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, INACTIVE);
+    X509Certificate expiringCert =
+        SelfSignedCaCertificate.create(
+                "www.example.tld",
+                Instant.parse("2020-09-02T00:00:00Z"),
+                Instant.parse("2021-06-01T00:00:00Z"))
+            .cert();
+    Registrar registrar =
+        persistResource(
+            createRegistrar("hostnameReg", "Hostname Registrar", expiringCert, null)
+                .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.hostname.example"))
+                .build());
+
+    ImmutableList<RegistrarInfo> results = action.getRegistrarsWithExpiringCertificates();
+    assertThat(results).hasSize(1);
+    assertThat(results.getFirst().registrar().getRegistrarId())
+        .isEqualTo(registrar.getRegistrarId());
+  }
+
+  @Test
+  void sendNotificationEmail_skipsRegistrarOnHostnameAuth() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    X509Certificate expiringCert =
+        SelfSignedCaCertificate.create(
+                "www.example.tld",
+                Instant.parse("2020-09-02T00:00:00Z"),
+                Instant.parse("2021-06-01T00:00:00Z"))
+            .cert();
+    Registrar registrar =
+        persistResource(
+            createRegistrar("hostnameReg", "Hostname Registrar", expiringCert, null)
+                .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.hostname.example"))
+                .build());
+    persistSampleContacts(registrar, Type.TECH);
+
+    assertThat(
+            action.sendNotificationEmail(
+                registrar,
+                START_INSTANT,
+                CertificateType.PRIMARY,
+                registrar.getClientCertificate()))
+        .isFalse();
+    verifyNoInteractions(sendEmailService);
+    assertThat(loadByEntity(registrar).getLastExpiringCertNotificationSentDate())
+        .isEqualTo(START_INSTANT);
+  }
+
+  @Test
+  void run_skipsRegistrarsOnHostnameAuthAndEmailsPinnedOnly() throws Exception {
+    persistFeatureFlag(ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH, ACTIVE);
+    X509Certificate expiringCert =
+        SelfSignedCaCertificate.create(
+                "www.example.tld",
+                Instant.parse("2020-09-02T00:00:00Z"),
+                Instant.parse("2021-06-01T00:00:00Z"))
+            .cert();
+    Registrar hostnameReg =
+        persistResource(
+            createRegistrar("hostnameReg", "Hostname Registrar", expiringCert, expiringCert)
+                .setAllowedEppClientCertificateHostnames(ImmutableSet.of("epp.hostname.example"))
+                .build());
+    persistSampleContacts(hostnameReg, Type.TECH);
+    Registrar pinnedReg =
+        persistResource(
+            createRegistrar("pinnedReg", "Pinned Registrar", expiringCert, null).build());
+    persistSampleContacts(pinnedReg, Type.TECH);
+
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(response.getPayload())
+        .isEqualTo("Done. Sent 1 expiring certificate notification emails in total.");
+    verify(sendEmailService, times(1)).sendEmail(any());
+    assertThat(loadByEntity(hostnameReg).getLastExpiringCertNotificationSentDate())
+        .isEqualTo(START_INSTANT);
+    assertThat(loadByEntity(hostnameReg).getLastExpiringFailoverCertNotificationSentDate())
+        .isEqualTo(START_INSTANT);
+    assertThat(loadByEntity(pinnedReg).getLastExpiringCertNotificationSentDate())
+        .isGreaterThan(START_INSTANT);
   }
 
   /**

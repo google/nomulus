@@ -15,6 +15,7 @@
 package google.registry.batch;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static google.registry.flows.certs.ClientCertificateHostnameAuthUtils.isHostnameAuthEnabled;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 import static java.time.ZoneOffset.UTC;
@@ -115,15 +116,17 @@ public class SendExpiringCertificateNotificationEmailAction implements Runnable 
   /**
    * Returns a list of registrars that should receive expiring notification emails.
    *
-   * <p>There are two certificates that should be considered (the main certificate and failOver
-   * certificate). The registrars should receive notifications if one of the certificate checks
-   * returns true.
+   * <p>Registrars with hostname-based client certificate authentication enabled are skipped since
+   * they no longer depend on pinned certificates. For remaining registrars, both the primary and
+   * failover certificates are checked.
    */
   @VisibleForTesting
   ImmutableList<RegistrarInfo> getRegistrarsWithExpiringCertificates() {
     logger.atInfo().log(
         "Getting a list of registrars that should receive expiring notification emails.");
+    Instant now = clock.now();
     return Streams.stream(Registrar.loadAllCached())
+        .filter(registrar -> !isHostnameAuthEnabled(registrar, now))
         .map(
             registrar ->
                 new RegistrarInfo(
@@ -153,6 +156,7 @@ public class SendExpiringCertificateNotificationEmailAction implements Runnable 
       CertificateType certificateType,
       Optional<String> certificate) {
     if (certificate.isEmpty()
+        || isHostnameAuthEnabled(registrar, clock.now())
         || !certificateChecker.shouldReceiveExpiringNotification(
             lastExpiringCertNotificationSentDate, certificate.get())) {
       return false;
