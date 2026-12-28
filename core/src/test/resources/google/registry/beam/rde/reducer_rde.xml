@@ -48,6 +48,7 @@
         <epp:extURI>urn:ietf:params:xml:ns:fee-0.11</epp:extURI>
         <epp:extURI>urn:ietf:params:xml:ns:fee-0.12</epp:extURI>
         <epp:extURI>urn:ietf:params:xml:ns:epp:fee-1.0</epp:extURI>
+        <epp:extURI>urn:ietf:params:xml:ns:allocationToken-1.0</epp:extURI>
     </rdeEppParams:svcExtension>
     <rdeEppParams:dcp>
         <epp:access>

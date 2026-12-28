@@ -107,6 +107,13 @@ public abstract class LoginFlowTestCase extends FlowTestCase<LoginFlow> {
   }
 
   @Test
+  void testSuccess_allocationTokenExtension() throws Exception {
+    doSuccessfulTest("login_valid_allocation_token_extension.xml");
+    assertThat(sessionMetadata.getServiceExtensionUris())
+        .containsExactly("urn:ietf:params:xml:ns:allocationToken-1.0");
+  }
+
+  @Test
   void testFailure_invalidVersion() {
     doFailingTest("login_invalid_version.xml", UnimplementedProtocolVersionException.class);
   }

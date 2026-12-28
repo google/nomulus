@@ -32,6 +32,7 @@ import google.registry.model.domain.launch.LaunchCreateExtension;
 import google.registry.model.domain.metadata.MetadataExtension;
 import google.registry.model.domain.rgp.RgpUpdateExtension;
 import google.registry.model.domain.secdns.SecDnsCreateExtension;
+import google.registry.model.domain.token.AllocationTokenExtension;
 import google.registry.model.eppinput.EppInput.CommandExtension;
 import google.registry.model.eppoutput.EppResponse.ResponseExtension;
 import jakarta.xml.bind.annotation.XmlSchema;
@@ -73,6 +74,7 @@ public class ProtocolDefinition {
         FeeCheckCommandExtensionStdV1.class,
         FeeCheckResponseExtensionStdV1.class,
         ServiceExtensionVisibility.ALL),
+    ALLOCATION_TOKEN_1_0(AllocationTokenExtension.class, null, ServiceExtensionVisibility.ALL),
     METADATA_1_0(MetadataExtension.class, null, ServiceExtensionVisibility.NONE);
 
     private final Class<? extends CommandExtension> commandExtensionClass;

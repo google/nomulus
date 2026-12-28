@@ -107,4 +107,10 @@ public class RdeMarshallerTest {
     assertThat(fragment.xml())
         .contains("<rdeDomain:exDate>294247-01-10T04:00:54.000Z</rdeDomain:exDate>");
   }
+
+  @Test
+  void testMarshalRdeEppParams_includesAllocationToken() {
+    String xml = new RdeMarshaller(STRICT).marshalRdeEppParams();
+    assertThat(xml).contains("<epp:extURI>urn:ietf:params:xml:ns:allocationToken-1.0</epp:extURI>");
+  }
 }

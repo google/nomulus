@@ -43,7 +43,12 @@ public class ProductionSimulatingFeeExtensionsTest {
     for (RegistryEnvironment env : RegistryEnvironment.values()) {
       env.setup();
       assertThat(ServiceExtension.FEE_1_00.isVisible()).isTrue();
+      assertThat(ServiceExtension.ALLOCATION_TOKEN_1_0.isVisible()).isTrue();
       assertThat(ServiceExtension.METADATA_1_0.isVisible()).isFalse();
+      assertThat(
+              ProtocolDefinition.getServiceExtensionFromUri(
+                  "urn:ietf:params:xml:ns:allocationToken-1.0"))
+          .isEqualTo(ServiceExtension.ALLOCATION_TOKEN_1_0);
       assertThat(ProtocolDefinition.getVisibleServiceExtensionUris())
           .containsExactly(
               "urn:ietf:params:xml:ns:launch-1.0",
@@ -52,7 +57,8 @@ public class ProductionSimulatingFeeExtensionsTest {
               "urn:ietf:params:xml:ns:fee-0.6",
               "urn:ietf:params:xml:ns:fee-0.11",
               "urn:ietf:params:xml:ns:fee-0.12",
-              "urn:ietf:params:xml:ns:epp:fee-1.0");
+              "urn:ietf:params:xml:ns:epp:fee-1.0",
+              "urn:ietf:params:xml:ns:allocationToken-1.0");
     }
   }
 }
