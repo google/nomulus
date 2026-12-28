@@ -17,6 +17,9 @@ package google.registry.flows;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
+import static google.registry.testing.DatabaseHelper.createTld;
+import static google.registry.testing.DatabaseHelper.newDomain;
+import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptions;
 import static google.registry.testing.TestDataHelper.loadFile;
 import static google.registry.testing.TestLogHandlerUtils.findFirstLogMessageByPrefix;
@@ -39,14 +42,17 @@ import com.google.common.net.InetAddresses;
 import com.google.common.testing.TestLogHandler;
 import google.registry.flows.certs.CertificateChecker;
 import google.registry.flows.domain.DomainCreateFlow;
+import google.registry.flows.exceptions.ResourceCreateContentionException;
 import google.registry.flows.quota.FlowQuotaManager;
 import google.registry.flows.quota.FlowQuotaManager.TooManyRequestsException;
+import google.registry.model.domain.Domain;
 import google.registry.model.eppcommon.Trid;
 import google.registry.model.eppinput.EppInput;
 import google.registry.model.eppoutput.EppOutput.ResponseOrGreeting;
 import google.registry.model.eppoutput.EppResponse;
 import google.registry.monitoring.whitebox.EppMetric;
 import google.registry.persistence.PersistenceModule.TransactionIsolationLevel;
+import google.registry.persistence.transaction.DatabaseException;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
 import google.registry.quota.NoopQuotaManager;
@@ -269,5 +275,63 @@ class FlowRunnerTest {
     flowRunner.flowQuotaManager = new FlowQuotaManager(mockQuotaManager, 3, Duration.ofSeconds(10));
     flowRunner.run(eppMetricBuilder);
     verify(mockQuotaManager).acquireQuota("TheRegistrar:example.tld", 3, Duration.ofSeconds(10));
+  }
+
+  @Test
+  void testRun_domainCreateDuplicateActiveIndexViolation_throwsResourceCreateContentionException() {
+    createTld("tld");
+    persistActiveDomain("example.tld");
+    flowRunner.isTransactional = true;
+    flowRunner.flowClass = DomainCreateFlow.class;
+    when(flowRunner.eppInput.getSingleTargetId()).thenReturn(Optional.of("example.tld"));
+    flowRunner.flowProvider =
+        () ->
+            (TransactionalFlow)
+                () -> {
+                  tm().insert(newDomain("example.tld"));
+                  return mock(EppResponse.class);
+                };
+    ResourceCreateContentionException thrown =
+        assertThrows(
+            ResourceCreateContentionException.class, () -> flowRunner.run(eppMetricBuilder));
+    assertAboutEppExceptions()
+        .that(thrown)
+        .marshalsToXml()
+        .and()
+        .hasMessage("Object with given ID (example.tld) already exists");
+  }
+
+  @Test
+  void testRun_domainCreateOtherUniqueConstraintViolation_rethrowsDatabaseException() {
+    createTld("tld");
+    Domain existing = persistActiveDomain("example.tld");
+    flowRunner.isTransactional = true;
+    flowRunner.flowClass = DomainCreateFlow.class;
+    when(flowRunner.eppInput.getSingleTargetId()).thenReturn(Optional.of("other.tld"));
+    flowRunner.flowProvider =
+        () ->
+            (TransactionalFlow)
+                () -> {
+                  tm().insert(newDomain("other.tld", existing.getRepoId()));
+                  return mock(EppResponse.class);
+                };
+    assertThrows(DatabaseException.class, () -> flowRunner.run(eppMetricBuilder));
+  }
+
+  @Test
+  void testRun_nonDomainCreateDuplicateActiveIndexViolation_rethrowsDatabaseException() {
+    createTld("tld");
+    persistActiveDomain("example.tld");
+    flowRunner.isTransactional = true;
+    flowRunner.flowClass = TestTransactionalFlow.class;
+    when(flowRunner.eppInput.getSingleTargetId()).thenReturn(Optional.of("example.tld"));
+    flowRunner.flowProvider =
+        () ->
+            (TransactionalFlow)
+                () -> {
+                  tm().insert(newDomain("example.tld"));
+                  return mock(EppResponse.class);
+                };
+    assertThrows(DatabaseException.class, () -> flowRunner.run(eppMetricBuilder));
   }
 }

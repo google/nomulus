@@ -36,6 +36,7 @@ import com.google.gson.reflect.TypeToken;
 import google.registry.flows.EppException.UnimplementedExtensionException;
 import google.registry.flows.EppTestComponent.FakeServerTridProvider;
 import google.registry.flows.FlowModule.EppExceptionInProviderException;
+import google.registry.flows.exceptions.ResourceCreateContentionException;
 import google.registry.model.eppcommon.Trid;
 import google.registry.model.eppoutput.EppOutput;
 import google.registry.model.eppoutput.EppResponse;
@@ -212,6 +213,32 @@ class EppControllerTest {
     LogRecord logRecord =
         findFirstLogRecordWithMessagePrefix(logHandler, "Flow returned failure response");
     assertThat(logRecord.getThrown()).isInstanceOf(UnimplementedExtensionException.class);
+  }
+
+  @Test
+  void testHandleEppCommand_resourceCreateContention_returnsObjectExists() throws Exception {
+    createTld("tld");
+    when(flowRunner.run(eppController.eppMetricBuilder))
+        .thenThrow(new ResourceCreateContentionException("example.tld"));
+    EppOutput output =
+        eppController.handleEppCommand(
+            sessionMetadata,
+            transportCredentials,
+            EppRequestSource.UNIT_TEST,
+            false,
+            true,
+            domainCreateXml.getBytes(UTF_8));
+    assertThat(output.getResponse().getResult().getCode()).isEqualTo(Code.OBJECT_EXISTS);
+    assertAboutLogs()
+        .that(logHandler)
+        .hasLogAtLevelWithMessage(INFO, "Flow returned failure response");
+    EppMetric expectedMetric =
+        EppMetric.builderForRequest(clock)
+            .setRegistrarId("some-client")
+            .setStatus(Code.OBJECT_EXISTS)
+            .setTld("tld")
+            .build();
+    verify(eppMetrics).incrementEppRequests(eq(expectedMetric));
   }
 
   @Test
