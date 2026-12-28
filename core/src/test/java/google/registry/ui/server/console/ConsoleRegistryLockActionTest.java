@@ -14,19 +14,31 @@
 
 package google.registry.ui.server.console;
 
+import static com.google.common.collect.Sets.union;
 import static com.google.common.io.BaseEncoding.base64;
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
+import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
+import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
 import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.newDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
+import static google.registry.testing.DatabaseHelper.persistDeletedDomain;
+import static google.registry.testing.DatabaseHelper.persistDomainWithDependentResources;
+import static google.registry.testing.DatabaseHelper.persistDomainWithPendingTransfer;
+import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.SqlHelper.getMostRecentRegistryLockByRepoId;
 import static google.registry.testing.SqlHelper.saveRegistryLock;
 import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.ui.server.console.ConsoleRegistryLockAction.ConsoleRegistryLockPostInput;
+import static google.registry.util.DateTimeUtils.minusDays;
+import static google.registry.util.DateTimeUtils.minusMonths;
+import static google.registry.util.DateTimeUtils.plusMonths;
+import static google.registry.util.DateTimeUtils.plusYears;
 import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 import static jakarta.servlet.http.HttpServletResponse.SC_FORBIDDEN;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
@@ -36,6 +48,7 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import google.registry.groups.GmailClient;
 import google.registry.model.console.GlobalRole;
 import google.registry.model.console.RegistrarRole;
@@ -57,11 +70,17 @@ import google.registry.util.StringGenerator;
 import jakarta.mail.internet.InternetAddress;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -72,6 +91,8 @@ import org.mockito.quality.Strictness;
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
+
+  private static final Instant DEFAULT_TIME = Instant.parse("2024-04-15T00:00:00.000Z");
 
   private static final String EXPECTED_EMAIL_MESSAGE =
       """
@@ -127,9 +148,16 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
 
   @Test
   void testGet_allCurrentlyValidLocks() {
+    Domain expiredDomain = persistActiveDomain("expired.test");
+    Domain expiredUnlockDomain = persistActiveDomain("expiredunlock.test");
+    Domain adminDomain = persistActiveDomain("adminexample.test");
+    Domain pendingDomain = persistActiveDomain("pending.test");
+    Domain incompleteUnlockDomain = persistActiveDomain("incompleteunlock.test");
+    Domain unlockedDomain = persistActiveDomain("unlocked.test");
+
     RegistryLock expiredLock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(expiredDomain.getRepoId())
             .setDomainName("expired.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("123456789ABCDEFGHJKLMNPQRSTUVWXY")
@@ -138,7 +166,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
     saveRegistryLock(expiredLock);
     RegistryLock expiredUnlock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(expiredUnlockDomain.getRepoId())
             .setDomainName("expiredunlock.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("123456789ABCDEFGHJKLMNPQRSTUVWXY")
@@ -151,7 +179,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
 
     RegistryLock regularLock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(defaultDomain.getRepoId())
             .setDomainName("example.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("123456789ABCDEFGHJKLMNPQRSTUVWXY")
@@ -161,7 +189,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
     clock.advanceOneMilli();
     RegistryLock adminLock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(adminDomain.getRepoId())
             .setDomainName("adminexample.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("122222222ABCDEFGHJKLMNPQRSTUVWXY")
@@ -170,7 +198,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
             .build();
     RegistryLock incompleteLock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(pendingDomain.getRepoId())
             .setDomainName("pending.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("111111111ABCDEFGHJKLMNPQRSTUVWXY")
@@ -179,7 +207,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
 
     RegistryLock incompleteUnlock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(incompleteUnlockDomain.getRepoId())
             .setDomainName("incompleteunlock.test")
             .setRegistrarId("TheRegistrar")
             .setVerificationCode("123456789ABCDEFGHJKLMNPQRSTUVWXY")
@@ -190,7 +218,7 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
 
     RegistryLock unlockedLock =
         new RegistryLock.Builder()
-            .setRepoId("repoId")
+            .setRepoId(unlockedDomain.getRepoId())
             .setDomainName("unlocked.test")
             .setRegistrarId("TheRegistrar")
             .setRegistryLockEmail("johndoe@theregistrar.com")
@@ -238,6 +266,114 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
     action.run();
     assertThat(response.getStatus()).isEqualTo(SC_OK);
     assertThat(response.getPayload()).isEqualTo("[]");
+  }
+
+  @Test
+  void testGet_filtersOutDeletedAndTransferredDomains() {
+    saveCompletedLock(defaultDomain, "123456789ABCDEFGHJKLMNPQRSTUUUUU");
+    saveCompletedLock(
+        persistDeletedDomain("deleted.test", minusDays(DEFAULT_TIME, 1)),
+        "222222222ABCDEFGHJKLMNPQRSTUUUUU");
+    saveCompletedLock(
+        persistResource(
+            newDomain("transferred.test")
+                .asBuilder()
+                .setPersistedCurrentSponsorRegistrarId("NewRegistrar")
+                .build()),
+        "333333333ABCDEFGHJKLMNPQRSTUUUUU");
+    saveCompletedLock(
+        persistDomainWithPendingTransfer(
+            persistDomainWithDependentResources(
+                "lazytransfer",
+                "test",
+                DEFAULT_TIME,
+                minusMonths(DEFAULT_TIME, 1),
+                plusMonths(DEFAULT_TIME, 11)),
+            minusDays(DEFAULT_TIME, 6),
+            minusDays(DEFAULT_TIME, 1),
+            plusYears(DEFAULT_TIME, 1)),
+        "444444444ABCDEFGHJKLMNPQRSTUUUUU");
+
+    action.run();
+
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(response.getPayload()).contains("\"domainName\":\"example.test\"");
+    assertThat(response.getPayload()).doesNotContain("deleted.test");
+    assertThat(response.getPayload()).doesNotContain("transferred.test");
+    assertThat(response.getPayload()).doesNotContain("lazytransfer.test");
+  }
+
+  @Test
+  void testGet_registryAdminClientId_seesCrossRegistrarSuperuserLocksOnly() throws Exception {
+    persistNewRegistrar("adminreg");
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setRegistrarId("adminreg")
+            .isSuperuser(true)
+            .setLockCompletionTime(DEFAULT_TIME)
+            .build());
+    Domain nonSuperuserDomain = persistActiveDomain("nonsuperuser.test");
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setRepoId(nonSuperuserDomain.getRepoId())
+            .setDomainName("nonsuperuser.test")
+            .setRegistrarId("adminreg")
+            .setVerificationCode("222222222ABCDEFGHJKLMNPQRSTUUUUU")
+            .isSuperuser(false)
+            .setLockCompletionTime(DEFAULT_TIME)
+            .build());
+    Domain deletedDomain = persistDeletedDomain("deleted.test", minusDays(DEFAULT_TIME, 1));
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setRepoId(deletedDomain.getRepoId())
+            .setDomainName("deleted.test")
+            .setRegistrarId("adminreg")
+            .setVerificationCode("333333333ABCDEFGHJKLMNPQRSTUUUUU")
+            .isSuperuser(true)
+            .setLockCompletionTime(DEFAULT_TIME)
+            .build());
+    user =
+        user.asBuilder()
+            .setUserRoles(
+                new UserRoles.Builder().setGlobalRole(GlobalRole.FTE).setIsAdmin(true).build())
+            .build();
+    action = createGetAction("adminreg");
+
+    action.run();
+
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(response.getPayload()).contains("\"domainName\":\"example.test\"");
+    assertThat(response.getPayload()).doesNotContain("nonsuperuser.test");
+    assertThat(response.getPayload()).doesNotContain("deleted.test");
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideNonAdminRolesForAdminRegistrar")
+  void testGet_registryAdminClientId_nonAdminUserDoesNotSeeCrossRegistrarLocks(UserRoles roles)
+      throws Exception {
+    persistNewRegistrar("adminreg");
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setRegistrarId("adminreg")
+            .isSuperuser(true)
+            .setLockCompletionTime(DEFAULT_TIME)
+            .build());
+    user = user.asBuilder().setUserRoles(roles).build();
+    action = createGetAction("adminreg");
+
+    action.run();
+
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(response.getPayload()).isEqualTo("[]");
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<UserRoles> provideNonAdminRolesForAdminRegistrar() {
+    return Stream.of(
+        new UserRoles.Builder()
+            .setRegistrarRoles(ImmutableMap.of("adminreg", RegistrarRole.PRIMARY_CONTACT))
+            .build(),
+        new UserRoles.Builder().setGlobalRole(GlobalRole.FTE).setIsAdmin(false).build());
   }
 
   @Test
@@ -495,6 +631,68 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
     assertThat(response.getPayload()).isEqualTo("Domain example.test is already unlocked");
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "SERVER_HOLD, Domain example.test cannot be locked while server statuses are present",
+    "PENDING_DELETE, Domain example.test cannot be locked while in pending delete",
+  })
+  void testPost_failure_lock_disallowedStatus(StatusValue status, String expectedMessage) {
+    persistResource(defaultDomain.asBuilder().addStatusValue(status).build());
+    action = createDefaultPostAction(true);
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_BAD_REQUEST);
+    assertThat(response.getPayload()).isEqualTo(expectedMessage);
+    assertThat(getMostRecentRegistryLockByRepoId(defaultDomain.getRepoId())).isEmpty();
+  }
+
+  @ParameterizedTest
+  @MethodSource("provideDisallowedUnlockPostCases")
+  void testPost_failure_unlock_disallowedState(
+      ImmutableSet<StatusValue> statuses, boolean isAdmin, String expectedMessage) {
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setLockCompletionTime(DEFAULT_TIME)
+            .isSuperuser(isAdmin)
+            .build());
+    persistResource(defaultDomain.asBuilder().setStatusValues(statuses).build());
+    if (isAdmin) {
+      user =
+          user.asBuilder()
+              .setUserRoles(
+                  new UserRoles.Builder().setGlobalRole(GlobalRole.FTE).setIsAdmin(true).build())
+              .build();
+    }
+    action = createDefaultPostAction(false);
+    action.run();
+    assertThat(response.getStatus()).isEqualTo(SC_BAD_REQUEST);
+    assertThat(response.getPayload()).isEqualTo(expectedMessage);
+  }
+
+  @SuppressWarnings("unused")
+  static Stream<Arguments> provideDisallowedUnlockPostCases() {
+    ImmutableSet<StatusValue> lockedWithHold =
+        union(REGISTRY_LOCK_STATUSES, ImmutableSet.of(SERVER_HOLD)).immutableCopy();
+    String serverStatusMsg =
+        "Domain example.test cannot be unlocked while server statuses are present";
+    return Stream.of(
+        Arguments.of(lockedWithHold, false, serverStatusMsg),
+        Arguments.of(lockedWithHold, true, serverStatusMsg),
+        Arguments.of(
+            ImmutableSet.of(SERVER_DELETE_PROHIBITED, SERVER_UPDATE_PROHIBITED),
+            false,
+            "Domain example.test is not fully registry-locked"));
+  }
+
+  private void saveCompletedLock(Domain domain, String verificationCode) {
+    saveRegistryLock(
+        createDefaultLockBuilder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName(domain.getDomainName())
+            .setVerificationCode(verificationCode)
+            .setLockCompletionTime(DEFAULT_TIME)
+            .build());
+  }
+
   private ConsoleRegistryLockAction createDefaultPostAction(boolean isLock) {
     return createPostAction("example.test", isLock, "registryLockPassword", null);
   }
@@ -508,24 +706,39 @@ public class ConsoleRegistryLockActionTest extends ConsoleActionBaseTestCase {
   }
 
   private ConsoleRegistryLockAction createGetAction() throws IOException {
-    return createGenericAction(createParams(), "GET", Optional.empty());
+    return createGetAction("TheRegistrar");
+  }
+
+  private ConsoleRegistryLockAction createGetAction(String registrarId) throws IOException {
+    return createGenericAction(createParams(), "GET", Optional.empty(), registrarId);
   }
 
   private ConsoleRegistryLockAction createGenericAction(
       ConsoleApiParams params,
       String method,
       Optional<ConsoleRegistryLockPostInput> optionalPostInput) {
+    return createGenericAction(params, method, optionalPostInput, "TheRegistrar");
+  }
+
+  private ConsoleRegistryLockAction createGenericAction(
+      ConsoleApiParams params,
+      String method,
+      Optional<ConsoleRegistryLockPostInput> optionalPostInput,
+      String registrarId) {
     when(params.request().getMethod()).thenReturn(method);
     when(params.request().getServerName()).thenReturn("registrarconsole.tld");
-    when(params.request().getParameter("registrarId")).thenReturn("TheRegistrar");
+    when(params.request().getParameter("registrarId")).thenReturn(registrarId);
     DomainLockUtils domainLockUtils =
         new DomainLockUtils(
             new DeterministicStringGenerator(StringGenerator.Alphabets.BASE_58),
             "adminreg",
             new CloudTasksHelper(clock).getTestCloudTasksUtils());
     response = (FakeResponse) params.response();
-    return new ConsoleRegistryLockAction(
-        params, domainLockUtils, gmailClient, optionalPostInput, "TheRegistrar");
+    ConsoleRegistryLockAction result =
+        new ConsoleRegistryLockAction(
+            params, domainLockUtils, gmailClient, optionalPostInput, registrarId);
+    result.registryAdminClientId = "adminreg";
+    return result;
   }
 
   private ConsoleApiParams createParams() {

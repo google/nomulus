@@ -583,7 +583,7 @@
         unlock_completion_time timestamp(6) with time zone,
         unlock_request_time timestamp(6) with time zone,
         verification_code text not null,
-        relock_revision_id bigint unique,
+        relock_revision_id bigint,
         primary key (revision_id),
         constraint idx_registry_lock_repo_id_revision_id unique (repo_id, revision_id)
     );

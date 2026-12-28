@@ -16,6 +16,7 @@ package google.registry.ui.server.console;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.request.Action.Method.GET;
 import static google.registry.request.Action.Method.POST;
@@ -23,6 +24,8 @@ import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 import static jakarta.servlet.http.HttpServletResponse.SC_UNAUTHORIZED;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
 import com.google.gson.annotations.Expose;
 import google.registry.flows.EppException;
@@ -30,9 +33,11 @@ import google.registry.flows.domain.DomainFlowUtils;
 import google.registry.groups.GmailClient;
 import google.registry.model.console.ConsolePermission;
 import google.registry.model.console.User;
+import google.registry.model.domain.Domain;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.registrar.Registrar;
 import google.registry.model.tld.RegistryLockDao;
+import google.registry.persistence.VKey;
 import google.registry.request.Action;
 import google.registry.request.Action.Service;
 import google.registry.request.Parameter;
@@ -45,6 +50,7 @@ import jakarta.inject.Inject;
 import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import javax.annotation.Nullable;
 
@@ -95,7 +101,7 @@ public class ConsoleRegistryLockAction extends ConsoleApiAction {
   @Override
   protected void getHandler(User user) {
     checkPermission(user, registrarId, ConsolePermission.REGISTRY_LOCK);
-    consoleApiParams.response().setPayload(consoleApiParams.gson().toJson(getLockedDomains()));
+    consoleApiParams.response().setPayload(consoleApiParams.gson().toJson(getLockedDomains(user)));
     consoleApiParams.response().setStatus(SC_OK);
   }
 
@@ -190,12 +196,40 @@ public class ConsoleRegistryLockAction extends ConsoleApiAction {
     }
   }
 
-  private ImmutableList<RegistryLock> getLockedDomains() {
+  private ImmutableList<RegistryLock> getLockedDomains(User user) {
+    boolean canViewCrossRegistrarAdminLocks =
+        registrarId.equals(registryAdminClientId) && user.getUserRoles().isAdmin();
     return tm().transact(
-            () ->
-                RegistryLockDao.getLocksByRegistrarId(registrarId).stream()
-                    .filter(lock -> !lock.isLockRequestExpired(tm().getTxTime()))
-                    .collect(toImmutableList()));
+            () -> {
+              Instant now = tm().getTxTime();
+              ImmutableList<RegistryLock> locks =
+                  RegistryLockDao.getLocksByRegistrarId(registrarId).stream()
+                      .filter(lock -> !lock.isLockRequestExpired(now))
+                      .collect(toImmutableList());
+              if (locks.isEmpty()) {
+                return ImmutableList.of();
+              }
+              ImmutableSet<VKey<Domain>> domainKeys =
+                  locks.stream()
+                      .map(lock -> VKey.create(Domain.class, lock.getRepoId()))
+                      .collect(toImmutableSet());
+              ImmutableMap<VKey<? extends Domain>, Domain> domainsByKey =
+                  tm().loadByKeysIfPresent(domainKeys);
+              return locks.stream()
+                  .filter(
+                      lock -> {
+                        Domain domain =
+                            domainsByKey.get(VKey.create(Domain.class, lock.getRepoId()));
+                        if (domain == null) {
+                          return false;
+                        }
+                        Domain projected = domain.cloneProjectedAtTime(now);
+                        return projected.getDeletionTime().isAfter(now)
+                            && ((lock.isSuperuser() && canViewCrossRegistrarAdminLocks)
+                                || projected.getCurrentSponsorRegistrarId().equals(registrarId));
+                      })
+                  .collect(toImmutableList());
+            });
   }
 
   public record ConsoleRegistryLockPostInput(
