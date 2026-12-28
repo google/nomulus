@@ -50,7 +50,7 @@ import google.registry.model.eppinput.EppInput.Options;
 import google.registry.model.eppinput.EppInput.Services;
 import google.registry.model.eppoutput.EppResponse;
 import google.registry.model.registrar.Registrar;
-import google.registry.util.PasswordUtils;
+import google.registry.util.PasswordUtils.HashAlgorithm;
 import google.registry.util.StopwatchLogger;
 import jakarta.inject.Inject;
 import java.util.Optional;
@@ -144,8 +144,9 @@ public class LoginFlow implements MutatingFlow {
     }
     stopwatch.tick("LoginFlow loadByRegistrarIdCached");
     // AuthenticationErrorExceptions will propagate up through here.
+    HashAlgorithm hashAlgorithm;
     try {
-      credentials.validate(registrar.get(), login.getPassword());
+      hashAlgorithm = credentials.validate(registrar.get(), login.getPassword());
     } catch (AuthenticationErrorException e) {
       sessionMetadata.incrementFailedLoginAttempts();
       if (sessionMetadata.getFailedLoginAttempts() > MAX_FAILED_LOGIN_ATTEMPTS_PER_CONNECTION) {
@@ -161,9 +162,7 @@ public class LoginFlow implements MutatingFlow {
 
     // TODO(b/458423787): Remove this circa March 2026 after enough time has passed for the logins
     // to have transitioned to Argon2 hashing.
-    if (login.getNewPassword().isPresent()
-        || registrar.get().getCurrentHashAlgorithm(login.getPassword()).orElse(null)
-            != PasswordUtils.HashAlgorithm.ARGON_2_ID) {
+    if (login.getNewPassword().isPresent() || hashAlgorithm != HashAlgorithm.ARGON_2_ID) {
       String newPassword =
           login
               .getNewPassword()

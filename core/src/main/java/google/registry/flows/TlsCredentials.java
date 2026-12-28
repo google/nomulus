@@ -32,6 +32,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
 import com.google.common.net.HostAndPort;
 import com.google.common.net.InetAddresses;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import dagger.Module;
 import dagger.Provides;
 import google.registry.config.RegistryConfig.Config;
@@ -44,6 +45,7 @@ import google.registry.request.HttpException.BadRequestException;
 import google.registry.request.RequestScope;
 import google.registry.util.CidrAddressBlock;
 import google.registry.util.Clock;
+import google.registry.util.PasswordUtils.HashAlgorithm;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.RegistryEnvironment;
 import jakarta.inject.Inject;
@@ -131,10 +133,12 @@ public class TlsCredentials implements TransportCredentials {
   }
 
   @Override
-  public void validate(Registrar registrar, String password) throws AuthenticationErrorException {
+  @CanIgnoreReturnValue
+  public HashAlgorithm validate(Registrar registrar, String password)
+      throws AuthenticationErrorException {
     validateIp(registrar);
     validateCertificate(registrar);
-    validatePassword(registrar, password);
+    return validatePassword(registrar, password);
   }
 
   /**
@@ -349,11 +353,11 @@ public class TlsCredentials implements TransportCredentials {
     return revoked;
   }
 
-  private void validatePassword(Registrar registrar, String password)
+  private HashAlgorithm validatePassword(Registrar registrar, String password)
       throws BadRegistrarPasswordException {
-    if (!registrar.verifyPassword(password)) {
-      throw new BadRegistrarPasswordException();
-    }
+    return registrar
+        .getCurrentHashAlgorithm(password)
+        .orElseThrow(BadRegistrarPasswordException::new);
   }
 
   @Override

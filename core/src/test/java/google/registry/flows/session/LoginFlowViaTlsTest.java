@@ -14,6 +14,7 @@
 
 package google.registry.flows.session;
 
+import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.common.FeatureFlag.FeatureName.ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH;
 import static google.registry.model.common.FeatureFlag.FeatureStatus.ACTIVE;
 import static google.registry.testing.DatabaseHelper.persistFeatureFlag;
@@ -24,6 +25,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.net.InetAddresses;
+import com.google.common.testing.TestLogHandler;
 import google.registry.flows.TlsCredentials;
 import google.registry.flows.TlsCredentials.BadRegistrarCertificateException;
 import google.registry.flows.TlsCredentials.BadRegistrarIpAddressException;
@@ -36,6 +38,8 @@ import google.registry.flows.session.LoginFlow.TooManyFailedLoginsException;
 import google.registry.model.registrar.Registrar;
 import google.registry.testing.CertificateSamples;
 import google.registry.util.CidrAddressBlock;
+import google.registry.util.JdkLoggerConfig;
+import google.registry.util.PasswordUtils;
 import java.net.InetAddress;
 import java.time.Instant;
 import java.util.Optional;
@@ -85,6 +89,26 @@ public class LoginFlowViaTlsTest extends LoginFlowTestCase {
     persistResource(getRegistrarBuilder().build());
     credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IP);
     doSuccessfulTest("login_valid.xml");
+  }
+
+  @Test
+  void testSuccess_withGoodCredentials_verifiesPasswordOnlyOnce() throws Exception {
+    clock.setTo(NOW);
+    persistResource(getRegistrarBuilder().build());
+    credentials = tlsCredentials(GOOD_CERT_HASH, GOOD_IP);
+    TestLogHandler logHandler = new TestLogHandler();
+    JdkLoggerConfig passwordUtilsLogger = JdkLoggerConfig.getConfig(PasswordUtils.class);
+    passwordUtilsLogger.addHandler(logHandler);
+    try {
+      doSuccessfulTest("login_valid.xml");
+    } finally {
+      passwordUtilsLogger.removeHandler(logHandler);
+    }
+    long verifyCount =
+        logHandler.getStoredLogRecords().stream()
+            .filter(record -> "ARGON_2_ID hash verified.".equals(record.getMessage()))
+            .count();
+    assertThat(verifyCount).isEqualTo(1);
   }
 
   @Test

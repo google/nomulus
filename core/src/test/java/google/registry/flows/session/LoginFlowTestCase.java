@@ -26,6 +26,7 @@ import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptio
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.testing.TestLogHandler;
 import google.registry.flows.EppException;
 import google.registry.flows.EppException.UnimplementedExtensionException;
 import google.registry.flows.EppException.UnimplementedObjectServiceException;
@@ -43,6 +44,7 @@ import google.registry.model.eppoutput.EppOutput;
 import google.registry.model.registrar.Registrar;
 import google.registry.model.registrar.Registrar.State;
 import google.registry.testing.DatabaseHelper;
+import google.registry.util.JdkLoggerConfig;
 import google.registry.util.PasswordUtils;
 import google.registry.util.PasswordUtils.HashAlgorithm;
 import org.junit.jupiter.api.BeforeEach;
@@ -84,6 +86,23 @@ public abstract class LoginFlowTestCase extends FlowTestCase<LoginFlow> {
   @Test
   void testSuccess() throws Exception {
     doSuccessfulTest("login_valid.xml");
+  }
+
+  @Test
+  void testSuccess_verifiesPasswordOnlyOnce() throws Exception {
+    TestLogHandler logHandler = new TestLogHandler();
+    JdkLoggerConfig passwordUtilsLogger = JdkLoggerConfig.getConfig(PasswordUtils.class);
+    passwordUtilsLogger.addHandler(logHandler);
+    try {
+      doSuccessfulTest("login_valid.xml");
+    } finally {
+      passwordUtilsLogger.removeHandler(logHandler);
+    }
+    long verifyCount =
+        logHandler.getStoredLogRecords().stream()
+            .filter(record -> "ARGON_2_ID hash verified.".equals(record.getMessage()))
+            .count();
+    assertThat(verifyCount).isEqualTo(1);
   }
 
   @Test
@@ -219,12 +238,24 @@ public abstract class LoginFlowTestCase extends FlowTestCase<LoginFlow> {
                   .setParameter("hash", newHash)
                   .executeUpdate();
             });
-    assertThat(loadRegistrar("NewRegistrar").getCurrentHashAlgorithm(password).get())
-        .isEqualTo(HashAlgorithm.SCRYPT_P_1);
-    doSuccessfulTest("login_valid.xml");
-    // Verifies that after successfully login, the password is re-hased with Scrypt.
-    assertThat(loadRegistrar("NewRegistrar").getCurrentHashAlgorithm(password).get())
-        .isEqualTo(HashAlgorithm.ARGON_2_ID);
+    assertThat(loadRegistrar("NewRegistrar").getCurrentHashAlgorithm(password))
+        .hasValue(HashAlgorithm.SCRYPT_P_1);
+    TestLogHandler logHandler = new TestLogHandler();
+    JdkLoggerConfig passwordUtilsLogger = JdkLoggerConfig.getConfig(PasswordUtils.class);
+    passwordUtilsLogger.addHandler(logHandler);
+    try {
+      doSuccessfulTest("login_valid.xml");
+    } finally {
+      passwordUtilsLogger.removeHandler(logHandler);
+    }
+    long scryptVerifyCount =
+        logHandler.getStoredLogRecords().stream()
+            .filter(record -> "SCRYPT_P_1 hash verified.".equals(record.getMessage()))
+            .count();
+    assertThat(scryptVerifyCount).isEqualTo(1);
+    // Verifies that after successfully login, the password is rehashed with Argon2.
+    assertThat(loadRegistrar("NewRegistrar").getCurrentHashAlgorithm(password))
+        .hasValue(HashAlgorithm.ARGON_2_ID);
   }
 
   @Test
