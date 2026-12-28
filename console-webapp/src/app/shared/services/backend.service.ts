@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import {
+  HttpClient,
+  HttpErrorResponse,
+  HttpParams,
+} from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Observable, catchError, of, throwError } from 'rxjs';
 
@@ -66,33 +70,29 @@ export class BackendService {
 
   getContacts(registrarId: string): Observable<Contact[]> {
     return this.http
-      .get<Contact[]>(
-        `/console-api/settings/contacts?registrarId=${registrarId}`
-      )
+      .get<Contact[]>('/console-api/settings/contacts', {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<Contact[]>(err)));
   }
 
   updateContact(registrarId: string, contact: Contact): Observable<Contact> {
-    return this.http.put<Contact>(
-      `/console-api/settings/contacts?registrarId=${registrarId}`,
-      contact
-    );
+    return this.http.put<Contact>('/console-api/settings/contacts', contact, {
+      params: new HttpParams().set('registrarId', registrarId),
+    });
   }
 
   createContact(registrarId: string, contact: Contact): Observable<Contact> {
-    return this.http.post<Contact>(
-      `/console-api/settings/contacts?registrarId=${registrarId}`,
-      contact
-    );
+    return this.http.post<Contact>('/console-api/settings/contacts', contact, {
+      params: new HttpParams().set('registrarId', registrarId),
+    });
   }
 
   deleteContact(registrarId: string, contact: Contact): Observable<Contact> {
-    return this.http.delete<Contact>(
-      `/console-api/settings/contacts?registrarId=${registrarId}`,
-      {
-        body: JSON.stringify(contact),
-      }
-    );
+    return this.http.delete<Contact>('/console-api/settings/contacts', {
+      body: JSON.stringify(contact),
+      params: new HttpParams().set('registrarId', registrarId),
+    });
   }
 
   getDomains(
@@ -103,34 +103,34 @@ export class BackendService {
     totalResults?: number,
     searchTerm?: string
   ): Observable<DomainListResult> {
-    var url = `/console-api/domain-list?registrarId=${registrarId}`;
+    let params = new HttpParams().set('registrarId', registrarId);
     if (checkpointTime) {
-      url += `&checkpointTime=${checkpointTime}`;
+      params = params.set('checkpointTime', checkpointTime);
     }
     if (pageNumber) {
-      url += `&pageNumber=${pageNumber}`;
+      params = params.set('pageNumber', pageNumber);
     }
     if (resultsPerPage) {
-      url += `&resultsPerPage=${resultsPerPage}`;
+      params = params.set('resultsPerPage', resultsPerPage);
     }
     if (totalResults) {
-      url += `&totalResults=${totalResults}`;
+      params = params.set('totalResults', totalResults);
     }
     if (searchTerm) {
-      url += `&searchTerm=${searchTerm}`;
+      params = params.set('searchTerm', searchTerm);
     }
     return this.http
-      .get<DomainListResult>(url)
+      .get<DomainListResult>('/console-api/domain-list', { params })
       .pipe(catchError((err) => this.errorCatcher<DomainListResult>(err)));
   }
 
   getHistoryLog(registrarId: string, userEmail?: string) {
+    let params = new HttpParams().set('registrarId', registrarId);
+    if (userEmail) {
+      params = params.set('consoleUserEmail', userEmail);
+    }
     return this.http
-      .get<HistoryRecord[]>(
-        userEmail
-          ? `/console-api/history?registrarId=${registrarId}&consoleUserEmail=${userEmail}`
-          : `/console-api/history?registrarId=${registrarId}`
-      )
+      .get<HistoryRecord[]>('/console-api/history', { params })
       .pipe(catchError((err) => this.errorCatcher<HistoryRecord[]>(err)));
   }
 
@@ -156,9 +156,9 @@ export class BackendService {
     registrarId: string
   ): Observable<SecuritySettingsBackendModel> {
     return this.http
-      .get<SecuritySettingsBackendModel>(
-        `/console-api/settings/security?registrarId=${registrarId}`
-      )
+      .get<SecuritySettingsBackendModel>('/console-api/settings/security', {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(
         catchError((err) =>
           this.errorCatcher<SecuritySettingsBackendModel>(err)
@@ -171,8 +171,11 @@ export class BackendService {
     securitySettings: SecuritySettingsBackendModel
   ): Observable<SecuritySettingsBackendModel> {
     return this.http.post<SecuritySettingsBackendModel>(
-      `/console-api/settings/security?registrarId=${registrarId}`,
-      securitySettings
+      '/console-api/settings/security',
+      securitySettings,
+      {
+        params: new HttpParams().set('registrarId', registrarId),
+      }
     );
   }
 
@@ -187,20 +190,25 @@ export class BackendService {
 
   getUsers(registrarId: string): Observable<User[]> {
     return this.http
-      .get<User[]>(`/console-api/users?registrarId=${registrarId}`)
+      .get<User[]>('/console-api/users', {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<User[]>(err)));
   }
 
   createUser(registrarId: string, maybeUser: User | null): Observable<User> {
     return this.http
-      .post<User>(`/console-api/users?registrarId=${registrarId}`, maybeUser)
+      .post<User>('/console-api/users', maybeUser, {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<User>(err)));
   }
 
   deleteUser(registrarId: string, user: User): Observable<any> {
     return this.http
-      .delete<any>(`/console-api/users?registrarId=${registrarId}`, {
+      .delete<any>('/console-api/users', {
         body: JSON.stringify(user),
+        params: new HttpParams().set('registrarId', registrarId),
       })
       .pipe(catchError((err) => this.errorCatcher<any>(err)));
   }
@@ -213,10 +221,15 @@ export class BackendService {
   ) {
     return this.http
       .post<any>(
-        `/console-api/bulk-domain?registrarId=${registrarId}&bulkDomainAction=${bulkDomainAction}`,
+        '/console-api/bulk-domain',
         {
           domainList: domainNames,
           reason,
+        },
+        {
+          params: new HttpParams()
+            .set('registrarId', registrarId)
+            .set('bulkDomainAction', bulkDomainAction),
         }
       )
       .pipe(catchError((err) => this.errorCatcher<any>(err)));
@@ -224,7 +237,9 @@ export class BackendService {
 
   updateUser(registrarId: string, updatedUser: User): Observable<any> {
     return this.http
-      .put<User>(`/console-api/users?registrarId=${registrarId}`, updatedUser)
+      .put<User>('/console-api/users', updatedUser, {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<any>(err)));
   }
 
@@ -251,21 +266,24 @@ export class BackendService {
     isLock: boolean
   ) {
     return this.http.post(
-      `/console-api/registry-lock?registrarId=${registrarId}`,
+      '/console-api/registry-lock',
       {
         domainName,
         password,
         isLock,
         relockDurationMillis,
+      },
+      {
+        params: new HttpParams().set('registrarId', registrarId),
       }
     );
   }
 
   getLocks(registrarId: string): Observable<DomainLocksResult[]> {
     return this.http
-      .get<DomainLocksResult[]>(
-        `/console-api/registry-lock?registrarId=${registrarId}`
-      )
+      .get<DomainLocksResult[]>('/console-api/registry-lock', {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<DomainLocksResult[]>(err)));
   }
 
@@ -273,15 +291,16 @@ export class BackendService {
     oteForm: Object,
     registrarId: string
   ): Observable<OteCreateResponse> {
-    return this.http.post<OteCreateResponse>(
-      `/console-api/ote?registrarId=${registrarId}`,
-      oteForm
-    );
+    return this.http.post<OteCreateResponse>('/console-api/ote', oteForm, {
+      params: new HttpParams().set('registrarId', registrarId),
+    });
   }
 
   getOteStatus(registrarId: string) {
     return this.http
-      .get<OteStatusResponse[]>(`/console-api/ote?registrarId=${registrarId}`)
+      .get<OteStatusResponse[]>('/console-api/ote', {
+        params: new HttpParams().set('registrarId', registrarId),
+      })
       .pipe(catchError((err) => this.errorCatcher<OteStatusResponse[]>(err)));
   }
 
@@ -289,8 +308,14 @@ export class BackendService {
     lockVerificationCode: string
   ): Observable<RegistryLockVerificationResponse> {
     return this.http.post<RegistryLockVerificationResponse>(
-      `/console-api/registry-lock-verify?lockVerificationCode=${lockVerificationCode}`,
-      {}
+      '/console-api/registry-lock-verify',
+      {},
+      {
+        params: new HttpParams().set(
+          'lockVerificationCode',
+          lockVerificationCode
+        ),
+      }
     );
   }
 
@@ -316,14 +341,22 @@ export class BackendService {
     verificationCode: string
   ): Observable<PasswordResetVerifyResponse> {
     return this.http.get<PasswordResetVerifyResponse>(
-      `/console-api/password-reset-verify?resetRequestVerificationCode=${verificationCode}`
+      '/console-api/password-reset-verify',
+      {
+        params: new HttpParams().set(
+          'resetRequestVerificationCode',
+          verificationCode
+        ),
+      }
     );
   }
 
   finalizePasswordReset(verificationCode: string, newPassword: string) {
-    return this.http.post(
-      `/console-api/password-reset-verify?resetRequestVerificationCode=${verificationCode}`,
-      newPassword
-    );
+    return this.http.post('/console-api/password-reset-verify', newPassword, {
+      params: new HttpParams().set(
+        'resetRequestVerificationCode',
+        verificationCode
+      ),
+    });
   }
 }
