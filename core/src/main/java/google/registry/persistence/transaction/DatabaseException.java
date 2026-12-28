@@ -14,12 +14,20 @@
 
 package google.registry.persistence.transaction;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Sets;
 import jakarta.persistence.PersistenceException;
 import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Optional;
+import java.util.Set;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 
 /**
  * Wraps an exception thrown by the JPA framework and captures the SQL error details (state and
@@ -54,6 +62,37 @@ public class DatabaseException extends PersistenceException {
       cachedMessage = getSqlError(getCause());
     }
     return cachedMessage;
+  }
+
+  /**
+   * Returns whether any {@link PSQLException} in the causal or {@link SQLException#getNextException
+   * next-exception} chain is a PostgreSQL unique-constraint violation ({@code SQLState 23505}) for
+   * {@code constraintName}.
+   */
+  public boolean isUniqueConstraintViolation(String constraintName) {
+    checkNotNull(constraintName, "constraintName");
+    Set<Throwable> visited = Sets.newIdentityHashSet();
+    Deque<Throwable> pending = new ArrayDeque<>();
+    pending.add(this);
+    while (!pending.isEmpty()) {
+      Throwable current = pending.removeFirst();
+      if (!visited.add(current)) {
+        continue;
+      }
+      if (current instanceof PSQLException psqlException
+          && PSQLState.UNIQUE_VIOLATION.getState().equals(psqlException.getSQLState())
+          && psqlException.getServerErrorMessage() != null
+          && constraintName.equals(psqlException.getServerErrorMessage().getConstraint())) {
+        return true;
+      }
+      if (current instanceof SQLException sqlException && sqlException.getNextException() != null) {
+        pending.addLast(sqlException.getNextException());
+      }
+      if (current.getCause() != null) {
+        pending.addLast(current.getCause());
+      }
+    }
+    return false;
   }
 
   /**

@@ -23,8 +23,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import java.sql.BatchUpdateException;
 import java.sql.SQLException;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
+import org.postgresql.util.ServerErrorMessage;
 
 /** Unit tests for {@link DatabaseException}. */
 public class DatabaseExceptionTest {
@@ -114,5 +118,78 @@ public class DatabaseExceptionTest {
     databaseException.getMessage();
     databaseException.getMessage();
     verify(sqlException, times(1)).getCause();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_directMatchAndMismatch() {
+    PSQLException psqlException =
+        new PSQLException(
+            new ServerErrorMessage("C23505\0ndomain_no_duplicate_active\0Mduplicate key"));
+    DatabaseException databaseException = new DatabaseException(psqlException);
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isTrue();
+    assertThat(databaseException.isUniqueConstraintViolation("Domain_pkey")).isFalse();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_nestedInCauseChain() {
+    PSQLException psqlException =
+        new PSQLException(
+            new ServerErrorMessage("C23505\0ndomain_no_duplicate_active\0Mduplicate key"));
+    BatchUpdateException batchException =
+        new BatchUpdateException("batch failed", "23505", 0, new int[0], psqlException);
+    DatabaseException databaseException =
+        new DatabaseException(new RuntimeException("outer", batchException));
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isTrue();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_onlyInNextExceptionChain() {
+    PSQLException psqlException =
+        new PSQLException(
+            new ServerErrorMessage("C23505\0ndomain_no_duplicate_active\0Mduplicate key"));
+    BatchUpdateException batchException = new BatchUpdateException("batch failed", "23505", null);
+    batchException.setNextException(psqlException);
+    DatabaseException databaseException = new DatabaseException(batchException);
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isTrue();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_differentSqlState_returnsFalse() {
+    PSQLException psqlException =
+        new PSQLException(
+            new ServerErrorMessage("C40001\0ndomain_no_duplicate_active\0Mserialization failure"));
+    DatabaseException databaseException = new DatabaseException(psqlException);
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isFalse();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_nullServerErrorMessage_returnsFalse() {
+    PSQLException psqlException = new PSQLException("duplicate key", PSQLState.UNIQUE_VIOLATION);
+    DatabaseException databaseException = new DatabaseException(psqlException);
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isFalse();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_nonPsqlException_returnsFalse() {
+    DatabaseException databaseException =
+        new DatabaseException(new SQLException("duplicate key", "23505"));
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isFalse();
+  }
+
+  @Test
+  void isUniqueConstraintViolation_handlesNextExceptionCycle() {
+    SQLException first = new SQLException("first", "23505");
+    SQLException second = new SQLException("second", "23505");
+    first.setNextException(second);
+    second.setNextException(first);
+    DatabaseException databaseException = new DatabaseException(first);
+    assertThat(databaseException.isUniqueConstraintViolation("domain_no_duplicate_active"))
+        .isFalse();
   }
 }

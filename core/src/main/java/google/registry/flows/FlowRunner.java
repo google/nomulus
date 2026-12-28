@@ -23,6 +23,8 @@ import google.registry.flows.FlowModule.LogSqlStatements;
 import google.registry.flows.FlowModule.RegistrarId;
 import google.registry.flows.FlowModule.Superuser;
 import google.registry.flows.FlowModule.Transactional;
+import google.registry.flows.domain.DomainCreateFlow;
+import google.registry.flows.exceptions.ResourceCreateContentionException;
 import google.registry.flows.quota.FlowQuotaManager;
 import google.registry.flows.session.LoginFlow;
 import google.registry.model.eppcommon.Trid;
@@ -30,6 +32,7 @@ import google.registry.model.eppinput.EppInput;
 import google.registry.model.eppoutput.EppOutput;
 import google.registry.monitoring.whitebox.EppMetric;
 import google.registry.persistence.PersistenceModule.TransactionIsolationLevel;
+import google.registry.persistence.transaction.DatabaseException;
 import google.registry.persistence.transaction.JpaTransactionManager;
 import google.registry.util.StopwatchLogger;
 import jakarta.inject.Inject;
@@ -40,6 +43,7 @@ import java.util.Optional;
 public class FlowRunner {
 
   private static final String COMMAND_LOG_FORMAT = "EPP Command" + "\n\t%s".repeat(8);
+  private static final String DOMAIN_NO_DUPLICATE_ACTIVE_CONSTRAINT = "domain_no_duplicate_active";
 
   private static final FluentLogger logger = FluentLogger.forEnclosingClass();
 
@@ -124,6 +128,12 @@ public class FlowRunner {
       return e.output;
     } catch (EppRuntimeException e) {
       throw e.getCause();
+    } catch (DatabaseException e) {
+      if (flowClass.equals(DomainCreateFlow.class)
+          && e.isUniqueConstraintViolation(DOMAIN_NO_DUPLICATE_ACTIVE_CONSTRAINT)) {
+        throw new ResourceCreateContentionException(eppInput.getSingleTargetId().orElse(""));
+      }
+      throw e;
     }
   }
 
