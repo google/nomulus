@@ -15,10 +15,12 @@
 package google.registry.flows;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.io.BaseEncoding.base64;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.common.FeatureFlag.FeatureName.ALLOW_EPP_CLIENT_CERT_HOSTNAME_AUTH;
 import static google.registry.model.common.FeatureFlag.FeatureStatus.ACTIVE;
 import static google.registry.model.common.FeatureFlag.FeatureStatus.INACTIVE;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT2;
 import static google.registry.testing.CertificateSamples.SAMPLE_CERT2_HASH;
@@ -58,6 +60,8 @@ import google.registry.testing.FakeClock;
 import google.registry.util.CidrAddressBlock;
 import google.registry.util.FakeHttpServletRequest;
 import google.registry.util.JdkLoggerConfig;
+import google.registry.util.PasswordUtils;
+import google.registry.util.PasswordUtils.HashAlgorithm;
 import google.registry.util.ProxyHttpHeaders;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
@@ -1469,5 +1473,30 @@ final class TlsCredentialsTest {
         () ->
             createTlsCredentials(Optional.of(SAMPLE_CERT2_HASH), true, ImmutableSet.of())
                 .validateCertificate(registrarWithoutPinned));
+  }
+
+  @Test
+  void testValidate_returnsVerifiedHashAlgorithm() throws Exception {
+    Registrar argonRegistrar = persistTheRegistrar(b -> b.setClientCertificate(SAMPLE_CERT3, NOW));
+    TlsCredentials tls =
+        createTlsCredentials(Optional.of(SAMPLE_CERT3_HASH), false, ImmutableSet.of());
+    assertThat(tls.validate(argonRegistrar, "password2")).isEqualTo(HashAlgorithm.ARGON_2_ID);
+
+    tm().transact(
+            () -> {
+              String encodedSalt =
+                  tm().query("SELECT salt FROM Registrar WHERE registrarId = :id", String.class)
+                      .setParameter("id", "TheRegistrar")
+                      .getSingleResult();
+              String scryptHash =
+                  PasswordUtils.hashPassword(
+                      "password2", base64().decode(encodedSalt), HashAlgorithm.SCRYPT_P_1);
+              tm().query("UPDATE Registrar SET passwordHash = :hash WHERE registrarId = :id")
+                  .setParameter("id", "TheRegistrar")
+                  .setParameter("hash", scryptHash)
+                  .executeUpdate();
+            });
+    Registrar scryptRegistrar = loadRegistrar("TheRegistrar");
+    assertThat(tls.validate(scryptRegistrar, "password2")).isEqualTo(HashAlgorithm.SCRYPT_P_1);
   }
 }

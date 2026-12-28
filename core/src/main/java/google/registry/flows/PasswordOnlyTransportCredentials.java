@@ -16,16 +16,17 @@ package google.registry.flows;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import google.registry.flows.EppException.AuthenticationErrorException;
 import google.registry.model.registrar.Registrar;
+import google.registry.util.PasswordUtils.HashAlgorithm;
 
 /** A transport credentials that validates the registrar's EPP password and nothing else. */
 public class PasswordOnlyTransportCredentials implements TransportCredentials {
   @Override
-  public void validate(Registrar r, String password) throws AuthenticationErrorException {
-    if (!r.verifyPassword(password)) {
-      throw new BadRegistrarPasswordException();
-    }
+  @CanIgnoreReturnValue
+  public HashAlgorithm validate(Registrar r, String password) throws AuthenticationErrorException {
+    return r.getCurrentHashAlgorithm(password).orElseThrow(BadRegistrarPasswordException::new);
   }
 
   @Override

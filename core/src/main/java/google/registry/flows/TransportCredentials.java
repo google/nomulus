@@ -14,19 +14,24 @@
 
 package google.registry.flows;
 
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import google.registry.flows.EppException.AuthenticationErrorException;
 import google.registry.model.registrar.Registrar;
+import google.registry.util.PasswordUtils.HashAlgorithm;
 
 /** Interface for objects containing registrar credentials provided via an EPP transport. */
 public interface TransportCredentials {
   /**
-   * Check that these credentials are valid for the registrar and optionally check the password.
+   * Check that these credentials are valid for the registrar and verify the password.
    *
    * <p>Called by {@link google.registry.flows.session.LoginFlow LoginFlow} to check the transport
    * credentials against the stored registrar's credentials. If they do not match, throw an {@link
    * AuthenticationErrorException}.
+   *
+   * @return the {@link HashAlgorithm} used to verify the password
    */
-  void validate(Registrar registrar, String password) throws AuthenticationErrorException;
+  @CanIgnoreReturnValue
+  HashAlgorithm validate(Registrar registrar, String password) throws AuthenticationErrorException;
 
   /** Registrar password is incorrect. */
   class BadRegistrarPasswordException extends AuthenticationErrorException {
