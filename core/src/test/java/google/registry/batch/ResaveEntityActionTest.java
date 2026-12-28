@@ -18,6 +18,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static google.registry.batch.AsyncTaskEnqueuer.PARAM_REQUESTED_TIME;
 import static google.registry.batch.AsyncTaskEnqueuer.PARAM_RESOURCE_KEY;
 import static google.registry.batch.AsyncTaskEnqueuer.QUEUE_ASYNC_ACTIONS;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
 import static google.registry.testing.DatabaseHelper.newDomain;
@@ -25,9 +26,14 @@ import static google.registry.testing.DatabaseHelper.persistDomainWithDependentR
 import static google.registry.testing.DatabaseHelper.persistDomainWithPendingTransfer;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.util.DateTimeUtils.plusDays;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import com.google.cloud.tasks.v2.HttpMethod;
+import com.google.cloud.tasks.v2.Task;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import google.registry.model.domain.Domain;
@@ -42,10 +48,13 @@ import google.registry.testing.CloudTasksHelper.TaskMatcher;
 import google.registry.testing.FakeClock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
@@ -55,12 +64,17 @@ import org.mockito.quality.Strictness;
 @ExtendWith(MockitoExtension.class)
 public class ResaveEntityActionTest {
 
+  private static final Instant DAY_0 = Instant.parse("2016-02-11T10:00:00Z");
+  private static final Instant DAY_30 = plusDays(DAY_0, 30);
+  private static final Instant DAY_35 = plusDays(DAY_0, 35);
+
+  private final FakeClock clock = new FakeClock(DAY_0);
+
   @RegisterExtension
   final JpaIntegrationTestExtension jpa =
-      new JpaTestExtensions.Builder().buildIntegrationTestExtension();
+      new JpaTestExtensions.Builder().withClock(clock).buildIntegrationTestExtension();
 
   @Mock private Response response;
-  private final FakeClock clock = new FakeClock(Instant.parse("2016-02-11T10:00:00Z"));
   private AsyncTaskEnqueuer asyncTaskEnqueuer;
   private final CloudTasksHelper cloudTasksHelper = new CloudTasksHelper(clock);
 
@@ -69,6 +83,38 @@ public class ResaveEntityActionTest {
     asyncTaskEnqueuer =
         AsyncTaskEnqueuerTest.createForTesting(cloudTasksHelper.getTestCloudTasksUtils());
     createTld("tld");
+  }
+
+  private static Domain persistPendingDeleteDomain(
+      String domainName, Instant redemptionEnd, Instant deletionTime) {
+    Domain newDomain = newDomain(domainName);
+    return persistResource(
+        newDomain
+            .asBuilder()
+            .setDeletionTime(deletionTime)
+            .setStatusValues(ImmutableSet.of(StatusValue.PENDING_DELETE))
+            .setGracePeriods(
+                ImmutableSet.of(
+                    GracePeriod.createWithoutBillingEvent(
+                        GracePeriodStatus.REDEMPTION,
+                        newDomain.getRepoId(),
+                        redemptionEnd,
+                        "TheRegistrar")))
+            .build());
+  }
+
+  private void assertResaveTaskEnqueued(Domain domain, Instant requestedAt, Instant scheduledAt) {
+    cloudTasksHelper.assertTasksEnqueued(
+        QUEUE_ASYNC_ACTIONS,
+        new TaskMatcher()
+            .path(ResaveEntityAction.PATH)
+            .method(HttpMethod.POST)
+            .service("backend")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .param(PARAM_RESOURCE_KEY, domain.createVKey().stringify())
+            // AsyncTaskEnqueuer formats PARAM_REQUESTED_TIME with Instant.toString().
+            .param(PARAM_REQUESTED_TIME, requestedAt.toString())
+            .scheduleTime(scheduledAt));
   }
 
   private void runAction(
@@ -106,42 +152,67 @@ public class ResaveEntityActionTest {
 
   @Test
   void test_domainPendingDeletion_isResavedAndReenqueued() {
-    Domain newDomain = newDomain("domain.tld");
-    Domain domain =
-        persistResource(
-            newDomain
-                .asBuilder()
-                .setDeletionTime(plusDays(clock.now(), 35))
-                .setStatusValues(ImmutableSet.of(StatusValue.PENDING_DELETE))
-                .setGracePeriods(
-                    ImmutableSet.of(
-                        GracePeriod.createWithoutBillingEvent(
-                            GracePeriodStatus.REDEMPTION,
-                            newDomain.getRepoId(),
-                            plusDays(clock.now(), 30),
-                            "TheRegistrar")))
-                .build());
+    Domain domain = persistPendingDeleteDomain("domain.tld", DAY_30, DAY_35);
     clock.advanceBy(Duration.ofDays(30));
-    Instant requestedTime = clock.now();
 
     assertThat(domain.getGracePeriods()).isNotEmpty();
-    runAction(
-        domain.createVKey().stringify(),
-        requestedTime,
-        ImmutableSortedSet.of(plusDays(requestedTime, 5)));
+    // Pass the original Day-0 requestedTime (as DomainDeleteFlow does); ResaveEntityAction must
+    // compute the next hop relative to the current transaction time (Day 30), not Day 0, so the
+    // Day-35 re-save at deletionTime (5d away, <= 30d MAX_ASYNC_ETA) is enqueued rather than
+    // silently dropped.
+    runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35));
     Domain resavedDomain = loadByEntity(domain);
     assertThat(resavedDomain.getGracePeriods()).isEmpty();
+    assertResaveTaskEnqueued(resavedDomain, DAY_30, DAY_35);
+  }
 
-    cloudTasksHelper.assertTasksEnqueued(
-        QUEUE_ASYNC_ACTIONS,
-        new TaskMatcher()
-            .path(ResaveEntityAction.PATH)
-            .method(HttpMethod.POST)
-            .service("backend")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .param(PARAM_RESOURCE_KEY, resavedDomain.createVKey().stringify())
-            .param(PARAM_REQUESTED_TIME, requestedTime.toString())
-            .scheduleTime(plusDays(clock.now(), 5)));
+  @ParameterizedTest
+  @ValueSource(ints = {35, 36})
+  void test_domainPendingDeletion_executedAtOrPastLastResaveTime_doesNotFailOrReenqueue(
+      int elapsedDays) {
+    Domain domain = persistPendingDeleteDomain("late.tld", DAY_30, DAY_35);
+    clock.advanceBy(Duration.ofDays(elapsedDays));
+
+    runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35));
+    assertThat(loadByEntity(domain).getGracePeriods()).isEmpty();
+    cloudTasksHelper.assertNoTasksEnqueued(QUEUE_ASYNC_ACTIONS);
+  }
+
+  @Test
+  void test_domainPendingDeletion_skipsElapsedResaveTimeAndEnqueuesFutureHop() {
+    Instant day36 = plusDays(DAY_0, 36);
+    Instant day40 = plusDays(DAY_0, 40);
+    Domain domain = persistPendingDeleteDomain("multi-hop.tld", DAY_30, day40);
+    clock.advanceBy(Duration.ofDays(36));
+
+    runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35, day40));
+    Domain resavedDomain = loadByEntity(domain);
+    assertThat(resavedDomain.getGracePeriods()).isEmpty();
+    assertResaveTaskEnqueued(resavedDomain, day36, day40);
+  }
+
+  @Test
+  void test_domainPendingDeletion_enqueuesResaveOutsideTransaction() {
+    Domain domain = persistPendingDeleteDomain("outside-tx.tld", DAY_30, DAY_35);
+    clock.advanceBy(Duration.ofDays(30));
+
+    AtomicBoolean enqueuedOutsideTx = new AtomicBoolean(false);
+    CloudTasksUtils spiedCloudTasksUtils = spy(cloudTasksHelper.getTestCloudTasksUtils());
+    doAnswer(
+            invocation -> {
+              assertThat(tm().inTransaction()).isFalse();
+              assertThat(loadByEntity(domain).getGracePeriods()).isEmpty();
+              enqueuedOutsideTx.set(true);
+              return invocation.callRealMethod();
+            })
+        .when(spiedCloudTasksUtils)
+        .enqueue(anyString(), any(Task.class));
+    asyncTaskEnqueuer = AsyncTaskEnqueuerTest.createForTesting(spiedCloudTasksUtils);
+
+    runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35));
+
+    assertThat(enqueuedOutsideTx.get()).isTrue();
+    assertResaveTaskEnqueued(domain, DAY_30, DAY_35);
   }
 
   @Test
