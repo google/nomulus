@@ -31,6 +31,7 @@ import google.registry.model.domain.fee06.FeeInfoCommandExtensionV06;
 import google.registry.model.domain.launch.LaunchCreateExtension;
 import google.registry.model.domain.metadata.MetadataExtension;
 import google.registry.model.domain.superuser.DomainTransferRequestSuperuserExtension;
+import google.registry.model.domain.token.AllocationTokenExtension;
 import google.registry.model.eppcommon.ProtocolDefinition.ServiceExtension;
 import google.registry.model.eppinput.EppInput;
 import google.registry.model.eppinput.EppInput.CommandExtension;
@@ -103,6 +104,47 @@ class ExtensionManagerTest {
             .build();
     manager.register(FeeInfoCommandExtensionV06.class);
     manager.validate();
+  }
+
+  @Test
+  void testAllocationTokenExtension_allowedWhenDeclared() throws Exception {
+    TestLogHandler handler = new TestLogHandler();
+    JdkLoggerConfig.getConfig(ExtensionManager.class).addHandler(handler);
+    try {
+      ExtensionManager manager =
+          new TestInstanceBuilder()
+              .setEppRequestSource(EppRequestSource.TLS)
+              .setDeclaredUris(ServiceExtension.ALLOCATION_TOKEN_1_0.getUri())
+              .setSuppliedExtensions(AllocationTokenExtension.class)
+              .build();
+      manager.register(AllocationTokenExtension.class);
+      manager.validate();
+      assertThat(handler.getStoredLogRecords()).isEmpty();
+    } finally {
+      JdkLoggerConfig.getConfig(ExtensionManager.class).removeHandler(handler);
+    }
+  }
+
+  @Test
+  void testAllocationTokenExtension_allowedAndLoggedWhenUndeclared() throws Exception {
+    TestLogHandler handler = new TestLogHandler();
+    JdkLoggerConfig.getConfig(ExtensionManager.class).addHandler(handler);
+    try {
+      ExtensionManager manager =
+          new TestInstanceBuilder()
+              .setEppRequestSource(EppRequestSource.TLS)
+              .setDeclaredUris()
+              .setSuppliedExtensions(AllocationTokenExtension.class)
+              .build();
+      manager.register(AllocationTokenExtension.class);
+      manager.validate();
+      assertThat(handler.getStoredLogRecords().stream().map(LogRecord::getMessage).toList())
+          .contains(
+              "Client clientId is attempting to run HelloFlow without declaring "
+                  + "URIs [urn:ietf:params:xml:ns:allocationToken-1.0] on login.");
+    } finally {
+      JdkLoggerConfig.getConfig(ExtensionManager.class).removeHandler(handler);
+    }
   }
 
   @Test
