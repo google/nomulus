@@ -33,6 +33,7 @@ import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBIT
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_CREATE;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_UPDATE;
 import static google.registry.model.tld.Tld.TldState.QUIET_PERIOD;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.assertBillingEvents;
 import static google.registry.testing.DatabaseHelper.assertDomainDnsRequests;
 import static google.registry.testing.DatabaseHelper.assertNoBillingEvents;
@@ -98,6 +99,8 @@ import google.registry.model.ImmutableObject;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainAuthInfo;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.RegistryLock;
@@ -1652,5 +1655,125 @@ class DomainUpdateFlowTest extends ResourceFlowTestCase<DomainUpdateFlow, Domain
 
   private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
     return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
+  }
+
+  @Test
+  void testSuccess_superuserUpdate_shadowDualWritesAdminServerStatusesAndPlumbsActorReason()
+      throws Exception {
+    eppRequestSource = EppRequestSource.TOOL;
+    actorEmail = "admin@example.com";
+    setEppInput("domain_update_add_server_status.xml");
+    persistReferencedEntities();
+    Domain domain = persistDomain();
+    clock.advanceOneMilli();
+
+    runFlowAsSuperuser();
+
+    Domain updated = reloadResourceByForeignKey();
+    assertAboutDomains().that(updated).hasStatusValue(SERVER_RENEW_PROHIBITED);
+    ImmutableList<DomainAdminServerStatus> adminRows =
+        tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()));
+    assertThat(adminRows).hasSize(1);
+    assertThat(adminRows.getFirst().getStatus()).isEqualTo(SERVER_RENEW_PROHIBITED);
+    assertThat(adminRows.getFirst().getAppliedBy()).hasValue("admin@example.com");
+    assertThat(adminRows.getFirst().getAppliedTime()).isEqualTo(updated.getLastEppUpdateTime());
+    assertThat(adminRows.getFirst().getReason()).hasValue("Test");
+  }
+
+  @Test
+  void testSuccess_superuserUpdate_partitionsServerAndNonServerStatuses() throws Exception {
+    actorEmail = "ops@example.com";
+    setEppInput(
+        "domain_update_status_change.xml",
+        ImmutableMap.of("STATUS_ADD", "clientUpdateProhibited", "STATUS_REM", "pendingDelete"));
+    persistReferencedEntities();
+    Domain domain =
+        persistResource(
+            persistDomain()
+                .asBuilder()
+                .setDomainName("example.tld")
+                .setStatusValues(ImmutableSet.of(PENDING_DELETE, SERVER_HOLD))
+                .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "prior@example.com",
+                        START_INSTANT,
+                        "existing")));
+
+    runFlowAsSuperuser();
+
+    Domain updated = reloadResourceByForeignKey();
+    assertAboutDomains()
+        .that(updated)
+        .hasExactlyStatusValues(CLIENT_UPDATE_PROHIBITED, SERVER_HOLD);
+    assertThat(
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId())))
+        .containsExactly(SERVER_HOLD);
+  }
+
+  @Test
+  void testSuccess_superuserRemoveServerStatus_deletesAdminRowAndHandlesUnbackfilled()
+      throws Exception {
+    setEppInput(
+        "domain_update_status_change.xml",
+        ImmutableMap.of("STATUS_ADD", "clientHold", "STATUS_REM", "serverHold"));
+    persistReferencedEntities();
+    Domain domain =
+        persistResource(
+            persistDomain()
+                .asBuilder()
+                .setDomainName("example.tld")
+                .setStatusValues(ImmutableSet.of(SERVER_HOLD, SERVER_UPDATE_PROHIBITED))
+                .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.saveAll(
+                    ImmutableList.of(
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_HOLD,
+                            "admin@example.com",
+                            START_INSTANT,
+                            "hold"),
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_UPDATE_PROHIBITED,
+                            "admin@example.com",
+                            START_INSTANT,
+                            "lock"))));
+
+    runFlowAsSuperuser();
+
+    assertAboutDomains()
+        .that(reloadResourceByForeignKey())
+        .hasExactlyStatusValues(CLIENT_HOLD, SERVER_UPDATE_PROHIBITED);
+    assertThat(
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId())))
+        .containsExactly(SERVER_UPDATE_PROHIBITED);
+
+    // Removing another server status without a pre-existing admin row also succeeds cleanly.
+    setEppInput(
+        "domain_update_status_change.xml",
+        ImmutableMap.of(
+            "STATUS_ADD", "clientTransferProhibited", "STATUS_REM", "serverUpdateProhibited"));
+    tm().transact(() -> DomainAdminServerStatusDao.deleteByDomainRepoId(domain.getRepoId()));
+    clock.advanceOneMilli();
+
+    runFlowAsSuperuser();
+
+    assertAboutDomains()
+        .that(reloadResourceByForeignKey())
+        .hasExactlyStatusValues(CLIENT_HOLD, CLIENT_TRANSFER_PROHIBITED);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
   }
 }

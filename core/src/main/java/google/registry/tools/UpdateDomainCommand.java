@@ -15,9 +15,11 @@
 package google.registry.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.model.domain.rgp.GracePeriodStatus.AUTO_RENEW;
 import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 import static java.util.function.Predicate.isEqual;
@@ -30,6 +32,7 @@ import com.google.common.collect.Sets;
 import com.google.common.flogger.FluentLogger;
 import google.registry.flows.ResourceFlowUtils;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainAuthInfo;
 import google.registry.model.domain.DomainCommand;
 import google.registry.model.domain.GracePeriodBase;
@@ -38,6 +41,7 @@ import google.registry.model.eppcommon.AuthInfo.PasswordAuth;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.eppinput.EppExtensions;
 import google.registry.model.eppinput.EppInput;
+import google.registry.model.tld.RegistryLockDao;
 import google.registry.tools.params.NameserversParameter;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -251,13 +255,33 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
 
       ImmutableSortedSet<StatusValue> statusesToRemove = ImmutableSortedSet.of();
       if (!statuses.isEmpty()) {
-        ImmutableSortedSet<StatusValue> current =
-            ImmutableSortedSet.copyOf(domain.getStatusValues());
+        ImmutableSet<StatusValue> protectedCustomerLockStatuses =
+            tm().transact(
+                    () -> {
+                      boolean hasActiveCustomerLock =
+                          RegistryLockDao.getMostRecentVerifiedLockByRepoId(domain.getRepoId())
+                              .filter(
+                                  lock ->
+                                      !lock.isSuperuser()
+                                          && lock.isLocked()
+                                          && lock.getRegistrarId()
+                                              .equals(domain.getCurrentSponsorRegistrarId()))
+                              .isPresent();
+                      if (!hasActiveCustomerLock) {
+                        return ImmutableSet.of();
+                      }
+                      ImmutableSortedSet<StatusValue> adminStatuses =
+                          DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId());
+                      return Sets.difference(REGISTRY_LOCK_STATUSES, adminStatuses).immutableCopy();
+                    });
+        ImmutableSet<StatusValue> current = domain.getStatusValues();
         ImmutableSet<StatusValue> target =
-            statuses.stream().map(StatusValue::fromXmlName).collect(ImmutableSet.toImmutableSet());
+            statuses.stream().map(StatusValue::fromXmlName).collect(toImmutableSet());
         ImmutableSortedSet<StatusValue> toAdd =
             ImmutableSortedSet.copyOf(Sets.difference(target, current));
-        statusesToRemove = ImmutableSortedSet.copyOf(Sets.difference(current, target));
+        statusesToRemove =
+            ImmutableSortedSet.copyOf(
+                Sets.difference(Sets.difference(current, protectedCustomerLockStatuses), target));
         if (!toAdd.isEmpty()) {
           addBuilder.setStatusValues(toAdd);
           hasAdd = true;

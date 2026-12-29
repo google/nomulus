@@ -166,6 +166,8 @@ import google.registry.model.billing.BillingBase.RenewalPriceBehavior;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.domain.fee.FeeQueryCommandExtensionItem.CommandName;
@@ -1739,6 +1741,15 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
     assertNoDnsRequests();
     Domain domain = reloadResourceByForeignKey();
     assertThat(domain.getStatusValues()).contains(SERVER_HOLD);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .containsExactly(
+            DomainAdminServerStatus.create(
+                domain.getRepoId(),
+                SERVER_HOLD,
+                "SYSTEM",
+                domain.getCreationTime(),
+                "NAME_COLLISION"));
     assertPollMessagesWithCollisionOneTime(domain);
   }
 
@@ -1756,6 +1767,15 @@ class DomainCreateFlowTest extends ResourceFlowTestCase<DomainCreateFlow, Domain
     assertNoDnsRequests();
     Domain domain = reloadResourceByForeignKey();
     assertThat(domain.getStatusValues()).contains(SERVER_HOLD);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .containsExactly(
+            DomainAdminServerStatus.create(
+                domain.getRepoId(),
+                SERVER_HOLD,
+                "SYSTEM",
+                domain.getCreationTime(),
+                "NAME_COLLISION"));
     assertPollMessagesWithCollisionOneTime(domain);
   }
 

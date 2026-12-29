@@ -114,14 +114,17 @@ public class ConsoleBulkDomainAction extends ConsoleApiAction {
     checkPermission(user, registrarId, actionType.getNecessaryPermission());
 
     ImmutableMap<String, ConsoleEppOutput> result =
-        domainNames.stream().collect(toImmutableMap(d -> d, d -> executeIfOwned(d, actionType)));
+        domainNames.stream()
+            .collect(
+                toImmutableMap(d -> d, d -> executeIfOwned(d, actionType, user.getEmailAddress())));
     handleHistoryAdditions(result, actionType);
     // Front end should parse situations where only some commands worked
     consoleApiParams.response().setPayload(consoleApiParams.gson().toJson(result));
     consoleApiParams.response().setStatus(SC_OK);
   }
 
-  private ConsoleEppOutput executeIfOwned(String domainName, ConsoleDomainActionType actionType) {
+  private ConsoleEppOutput executeIfOwned(
+      String domainName, ConsoleDomainActionType actionType, String actorEmail) {
     // Actions with runAsSuperuser() == true (SUSPEND and UNSUSPEND) execute EPP with
     // isSuperuser=true, which bypasses EPP's own verifyResourceOwnership check. Load the domain
     // inside the same transaction that the EPP flow enlists in so ownership is verified atomically
@@ -131,7 +134,7 @@ public class ConsoleBulkDomainAction extends ConsoleApiAction {
               Optional<Domain> domain =
                   ForeignKeyUtils.loadResource(Domain.class, domainName, tm().getTxTime());
               if (domain.isEmpty()) {
-                return executeEpp(actionType.getXmlContentsToRun(domainName), false);
+                return executeEpp(actionType.getXmlContentsToRun(domainName), false, actorEmail);
               }
               if (!domain.get().getCurrentSponsorRegistrarId().equals(registrarId)) {
                 return new ConsoleEppOutput(
@@ -140,7 +143,9 @@ public class ConsoleBulkDomainAction extends ConsoleApiAction {
                     Result.Code.AUTHORIZATION_ERROR.code);
               }
               return executeEpp(
-                  actionType.getXmlContentsToRun(domainName), actionType.runAsSuperuser());
+                  actionType.getXmlContentsToRun(domainName),
+                  actionType.runAsSuperuser(),
+                  actorEmail);
             });
   }
 
@@ -166,7 +171,7 @@ public class ConsoleBulkDomainAction extends ConsoleApiAction {
                                     .setType(actionType.getConsoleUpdateHistoryType()))));
   }
 
-  private ConsoleEppOutput executeEpp(String xml, boolean isSuperuser) {
+  private ConsoleEppOutput executeEpp(String xml, boolean isSuperuser, String actorEmail) {
     return ConsoleEppOutput.fromEppOutput(
         eppController.handleEppCommand(
             new StatelessRequestSessionMetadata(
@@ -176,7 +181,8 @@ public class ConsoleBulkDomainAction extends ConsoleApiAction {
             EppRequestSource.CONSOLE,
             false,
             isSuperuser,
-            xml.getBytes(UTF_8)));
+            xml.getBytes(UTF_8),
+            actorEmail));
   }
 
   public record ConsoleEppOutput(@Expose String message, @Expose int responseCode) {

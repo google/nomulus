@@ -87,6 +87,7 @@ public abstract class FlowTestCase<F extends Flow> {
   protected FakeClock clock = new FakeClock(Instant.now());
   protected TransportCredentials credentials = new PasswordOnlyTransportCredentials();
   protected EppRequestSource eppRequestSource = EppRequestSource.UNIT_TEST;
+  @Nullable protected String actorEmail;
   protected CloudTasksHelper cloudTasksHelper;
   protected Optional<SimplifiedJedisClient> jedisClient = Optional.empty();
 
@@ -237,6 +238,7 @@ public abstract class FlowTestCase<F extends Flow> {
                 .setEppRequestSource(eppRequestSource)
                 .setIsDryRun(commitMode.equals(CommitMode.DRY_RUN))
                 .setIsSuperuser(userPrivileges.equals(UserPrivileges.SUPERUSER))
+                .setActorEmail(actorEmail)
                 .setInputXmlBytes(eppLoader.getEppXml().getBytes(UTF_8))
                 .setEppInput(eppLoader.getEpp())
                 .build())

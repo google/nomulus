@@ -14,6 +14,8 @@
 
 package google.registry.flows.domain;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.ImmutableSortedSet.toImmutableSortedSet;
 import static com.google.common.collect.Sets.symmetricDifference;
 import static com.google.common.collect.Sets.union;
@@ -47,6 +49,7 @@ import com.google.common.collect.Sets;
 import com.google.common.net.InternetDomainName;
 import google.registry.flows.EppException;
 import google.registry.flows.ExtensionManager;
+import google.registry.flows.FlowModule.ActorEmail;
 import google.registry.flows.FlowModule.RegistrarId;
 import google.registry.flows.FlowModule.Superuser;
 import google.registry.flows.FlowModule.TargetId;
@@ -63,6 +66,8 @@ import google.registry.model.ImmutableObject;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainCommand.Update;
 import google.registry.model.domain.DomainCommand.Update.Change;
 import google.registry.model.domain.DomainCommand.Update.DomainAddRemove;
@@ -147,6 +152,7 @@ public final class DomainUpdateFlow implements MutatingFlow {
   @Inject @RegistrarId String registrarId;
   @Inject @TargetId String targetId;
   @Inject @Superuser boolean isSuperuser;
+  @Inject @ActorEmail Optional<String> actorEmail;
   @Inject Trid trid;
   @Inject DomainHistory.Builder historyBuilder;
   @Inject EppResponse.Builder responseBuilder;
@@ -202,11 +208,38 @@ public final class DomainUpdateFlow implements MutatingFlow {
                         .build())
                 .build());
     persistEntityChanges(entityChanges);
-    if (isSuperuser
-        && !Sets.intersection(command.getInnerRemove().getStatusValues(), REGISTRY_LOCK_STATUSES)
-            .isEmpty()
-        && Sets.intersection(newDomain.getStatusValues(), REGISTRY_LOCK_STATUSES).isEmpty()) {
-      RegistryLockDao.closeOpenLocksForRepoId(newDomain.getRepoId(), now);
+    if (isSuperuser) {
+      ImmutableSet<StatusValue> addedServerStatuses =
+          command.getInnerAdd().getStatusValues().stream()
+              .filter(StatusValue::isServerSettable)
+              .collect(toImmutableSet());
+      ImmutableSet<StatusValue> removedServerStatuses =
+          command.getInnerRemove().getStatusValues().stream()
+              .filter(StatusValue::isServerSettable)
+              .collect(toImmutableSet());
+      if (!addedServerStatuses.isEmpty()) {
+        String reason =
+            eppInput
+                .getSingleExtension(MetadataExtension.class)
+                .map(MetadataExtension::getReason)
+                .orElse(null);
+        String appliedBy = actorEmail.orElse(null);
+        DomainAdminServerStatusDao.saveAll(
+            addedServerStatuses.stream()
+                .map(
+                    status ->
+                        DomainAdminServerStatus.create(
+                            newDomain.getRepoId(), status, appliedBy, now, reason))
+                .collect(toImmutableList()));
+      }
+      if (!removedServerStatuses.isEmpty()) {
+        DomainAdminServerStatusDao.deleteByDomainRepoIdAndStatuses(
+            newDomain.getRepoId(), removedServerStatuses);
+      }
+      if (!Sets.intersection(removedServerStatuses, REGISTRY_LOCK_STATUSES).isEmpty()
+          && Sets.intersection(newDomain.getStatusValues(), REGISTRY_LOCK_STATUSES).isEmpty()) {
+        RegistryLockDao.closeOpenLocksForRepoId(newDomain.getRepoId(), now);
+      }
     }
     return responseBuilder.build();
   }

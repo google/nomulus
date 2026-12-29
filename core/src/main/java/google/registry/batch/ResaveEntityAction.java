@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.flogger.FluentLogger;
 import google.registry.model.EppResource;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.tld.RegistryLockDao;
 import google.registry.persistence.VKey;
 import google.registry.request.Action;
@@ -100,6 +101,7 @@ public class ResaveEntityAction implements Runnable {
                     Instant deletionTime = projectedDomain.getDeletionTime();
                     if (!deletionTime.isAfter(now)) {
                       RegistryLockDao.closeOpenLocksForRepoId(projectedDomain.getRepoId(), now);
+                      DomainAdminServerStatusDao.deleteByDomainRepoId(projectedDomain.getRepoId());
                     } else if (resaveTimes.tailSet(now, false).isEmpty()
                         && !deletionTime.isAfter(now.plus(FINAL_PURGE_SKEW_WINDOW))) {
                       retryForPendingPurge.set(true);

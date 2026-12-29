@@ -234,6 +234,15 @@
         primary key (repo_id)
     );
 
+    create table "DomainAdminServerStatus" (
+        domain_repo_id text not null,
+        status text not null check ((status in ('CLIENT_DELETE_PROHIBITED','CLIENT_HOLD','CLIENT_RENEW_PROHIBITED','CLIENT_TRANSFER_PROHIBITED','CLIENT_UPDATE_PROHIBITED','INACTIVE','LINKED','OK','PENDING_CREATE','PENDING_DELETE','PENDING_TRANSFER','PENDING_UPDATE','SERVER_DELETE_PROHIBITED','SERVER_HOLD','SERVER_RENEW_PROHIBITED','SERVER_TRANSFER_PROHIBITED','SERVER_UPDATE_PROHIBITED'))),
+        applied_by text,
+        applied_time timestamp(6) with time zone not null,
+        reason text,
+        primary key (domain_repo_id, status)
+    );
+
     create table "DomainDsDataHistory" (
         ds_data_history_revision_id bigint not null,
         algorithm integer not null,

@@ -41,6 +41,7 @@ import google.registry.persistence.transaction.JpaTransactionManager;
 import jakarta.inject.Qualifier;
 import java.lang.annotation.Documented;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /** Module to choose and instantiate an EPP flow. */
 @Module
@@ -53,6 +54,7 @@ public class FlowModule {
   private boolean isDryRun;
   private EppRequestSource eppRequestSource;
   private boolean isSuperuser;
+  @Nullable private String actorEmail;
 
   private FlowModule() {}
 
@@ -92,6 +94,11 @@ public class FlowModule {
 
     Builder setCredentials(TransportCredentials credentials) {
       module.credentials = credentials;
+      return this;
+    }
+
+    Builder setActorEmail(@Nullable String actorEmail) {
+      module.actorEmail = actorEmail;
       return this;
     }
 
@@ -158,6 +165,13 @@ public class FlowModule {
   @Superuser
   boolean provideIsSuperuser() {
     return isSuperuser;
+  }
+
+  @Provides
+  @FlowScope
+  @ActorEmail
+  Optional<String> provideActorEmail() {
+    return Optional.ofNullable(actorEmail).filter(email -> !email.isBlank());
   }
 
   @Provides
@@ -364,4 +378,9 @@ public class FlowModule {
   @Qualifier
   @Documented
   public @interface LogSqlStatements {}
+
+  /** Dagger qualifier for the authenticated actor email initiating an EPP flow, if known. */
+  @Qualifier
+  @Documented
+  public @interface ActorEmail {}
 }

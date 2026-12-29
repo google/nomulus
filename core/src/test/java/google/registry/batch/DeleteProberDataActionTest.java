@@ -37,8 +37,10 @@ import google.registry.model.ImmutableObject;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
+import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.poll.PollMessage;
 import google.registry.model.reporting.HistoryEntry;
 import google.registry.model.tld.Tld;
@@ -331,13 +333,22 @@ class DeleteProberDataActionTest {
                 "TheRegistrar",
                 billingEvent.createVKey()));
     domain = persistResource(domain.asBuilder().addGracePeriod(gracePeriod).build());
+    DomainAdminServerStatus adminStatus =
+        persistResource(
+            DomainAdminServerStatus.create(
+                domain.getRepoId(),
+                StatusValue.SERVER_HOLD,
+                "SYSTEM",
+                DELETION_TIME,
+                "prober hold"));
     ImmutableSet.Builder<ImmutableObject> builder =
         new ImmutableSet.Builder<ImmutableObject>()
             .add(domain)
             .add(historyEntry)
             .add(billingEvent)
             .add(pollMessage)
-            .add(gracePeriod);
+            .add(gracePeriod)
+            .add(adminStatus);
     return builder.build();
   }
 

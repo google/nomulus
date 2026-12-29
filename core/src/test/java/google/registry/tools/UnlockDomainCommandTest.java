@@ -18,6 +18,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
@@ -31,12 +32,15 @@ import com.google.common.collect.ImmutableSet;
 import google.registry.model.console.User;
 import google.registry.model.console.UserRoles;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.registrar.Registrar.Type;
 import google.registry.testing.CloudTasksHelper;
 import google.registry.testing.DatabaseHelper;
 import google.registry.testing.DeterministicStringGenerator;
 import google.registry.util.StringGenerator.Alphabets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -168,9 +172,23 @@ class UnlockDomainCommandTest extends CommandTestCase<UnlockDomainCommand> {
   void testSuccess_adminClient_allowsServerHold() throws Exception {
     Domain domain = persistLockedDomain("example.tld", "TheRegistrar");
     persistResource(domain.asBuilder().addStatusValue(SERVER_HOLD).build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        Instant.parse("2022-09-01T00:00:00.000Z"),
+                        "hold")));
     runCommandForced("example.tld");
     assertThat(reloadResource(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
     assertThat(reloadResource(domain).getStatusValues()).contains(SERVER_HOLD);
+    assertThat(
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId())))
+        .containsExactly(SERVER_HOLD);
   }
 
   @Test

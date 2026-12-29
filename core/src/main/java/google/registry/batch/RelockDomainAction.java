@@ -27,6 +27,7 @@ import com.google.common.net.MediaType;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.groups.GmailClient;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.registrar.Registrar;
@@ -211,7 +212,9 @@ public class RelockDomainAction implements Runnable {
         Optional.of(oldLock.getRepoId()),
         oldLock.getRegistrarId(),
         oldLock.getRegistryLockEmail(),
-        oldLock.isSuperuser());
+        oldLock.isSuperuser(),
+        oldLock.isSuperuser() ? "SYSTEM" : null,
+        oldLock.isSuperuser() ? "Automated registry relock" : null);
     return new RelockOutcome.Relocked(oldLock);
   }
 
@@ -242,6 +245,10 @@ public class RelockDomainAction implements Runnable {
       checkArgument(
           statusValues.stream().noneMatch(StatusValue::isServerSettable),
           "Domain %s cannot be re-locked while server statuses are present.",
+          domainName);
+      checkArgument(
+          !DomainAdminServerStatusDao.hasAdminServerStatuses(domain.getRepoId()),
+          "Domain %s cannot be re-locked while admin server statuses are present.",
           domainName);
       Registrar registrar =
           registrarOptional.orElseThrow(

@@ -501,6 +501,50 @@ public final class RegistryLockDaoTest extends EntityTestCase {
     assertThat(getRegistryLockByRevisionId(otherRepoUnverified.getRevisionId())).isPresent();
   }
 
+  @Test
+  void testGetOpenLocksAndCloseOpenSuperuserLocksForRepoId_preservesCustomerAndUnexpiredLocks() {
+    Instant earlier = fakeClock.now();
+    RegistryLock openCustomerLock =
+        saveRegistryLock(
+            createLock("111111111ABCDEFGHJKLMNPQRSTUVWXY")
+                .isSuperuser(false)
+                .setRegistryLockEmail("user@example.com")
+                .setLockCompletionTime(earlier)
+                .build());
+    RegistryLock openSuperuserVerified =
+        saveRegistryLock(
+            createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+                .isSuperuser(true)
+                .setLockCompletionTime(earlier)
+                .setUnlockRequestTime(earlier)
+                .setRelockDuration(Duration.ofHours(6))
+                .build());
+    RegistryLock expiredSuperuserUnverified =
+        saveRegistryLock(createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY").isSuperuser(true).build());
+
+    // Advance past the 1-hour lock request expiry, then create a fresh unexpired SU lock request.
+    fakeClock.advanceBy(Duration.ofHours(2));
+    RegistryLock unexpiredSuperuserUnverified =
+        saveRegistryLock(createLock("444444444ABCDEFGHJKLMNPQRSTUVWXY").isSuperuser(true).build());
+
+    assertThat(tm().transact(() -> RegistryLockDao.getOpenLocksByRepoId("repoId"))).hasSize(4);
+
+    fakeClock.advanceOneMilli();
+    Instant closeTime = fakeClock.now();
+    int closed =
+        tm().transact(() -> RegistryLockDao.closeOpenSuperuserLocksForRepoId("repoId", closeTime));
+    assertThat(closed).isEqualTo(2);
+    assertThat(unlockTimeOf(openCustomerLock)).isEmpty();
+    RegistryLock reloadedSu =
+        getRegistryLockByRevisionId(openSuperuserVerified.getRevisionId()).get();
+    assertThat(reloadedSu.getUnlockCompletionTime()).hasValue(closeTime);
+    assertThat(reloadedSu.getUnlockRequestTime()).isEmpty();
+    assertThat(reloadedSu.getRelockDuration()).isEmpty();
+    assertThat(getRegistryLockByRevisionId(expiredSuperuserUnverified.getRevisionId())).isEmpty();
+    assertThat(getRegistryLockByRevisionId(unexpiredSuperuserUnverified.getRevisionId()))
+        .isPresent();
+  }
+
   private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
     return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
   }

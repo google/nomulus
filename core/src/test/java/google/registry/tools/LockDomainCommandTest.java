@@ -16,6 +16,7 @@ package google.registry.tools;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.eppcommon.StatusValue.SERVER_TRANSFER_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
@@ -23,16 +24,28 @@ import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.SqlHelper.getMostRecentRegistryLockByRepoId;
 import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.google.api.client.json.webtoken.JsonWebSignature;
+import com.google.api.client.json.webtoken.JsonWebSignature.Header;
+import com.google.api.client.json.webtoken.JsonWebToken.Payload;
+import com.google.auth.oauth2.ServiceAccountCredentials;
+import com.google.auth.oauth2.TokenVerifier;
+import com.google.auth.oauth2.TokenVerifier.VerificationException;
 import com.google.common.collect.ImmutableList;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.registrar.Registrar.Type;
 import google.registry.testing.CloudTasksHelper;
 import google.registry.testing.DatabaseHelper;
 import google.registry.testing.DeterministicStringGenerator;
+import google.registry.util.GoogleCredentialsBundle;
 import google.registry.util.StringGenerator.Alphabets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -127,5 +140,87 @@ class LockDomainCommandTest extends CommandTestCase<LockDomainCommand> {
             IllegalArgumentException.class,
             () -> runCommandForced("--client=NewRegistrar", "dupe.tld", "dupe.tld"));
     assertThat(e).hasMessageThat().isEqualTo("Duplicate domain arguments found: 'dupe.tld'");
+  }
+
+  @Test
+  void testSuccess_writesAdminServerStatusWithServiceAccountAndReason() throws Exception {
+    Domain domain = persistActiveDomain("example.tld");
+    ServiceAccountCredentials saCredentials = mock(ServiceAccountCredentials.class);
+    when(saCredentials.getClientEmail()).thenReturn("lock-sa@example.iam.gserviceaccount.com");
+    GoogleCredentialsBundle bundle = mock(GoogleCredentialsBundle.class);
+    when(bundle.getGoogleCredentials()).thenReturn(saCredentials);
+    command.credentialsBundle = () -> bundle;
+
+    runCommandForced("--reason=Administrative lock", "example.tld");
+
+    assertThat(getMostRecentRegistryLockByRepoId(domain.getRepoId()).get().isSuperuser()).isTrue();
+    ImmutableList<DomainAdminServerStatus> adminRows =
+        tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()));
+    assertThat(adminRows.stream().map(DomainAdminServerStatus::getStatus))
+        .containsExactlyElementsIn(REGISTRY_LOCK_STATUSES);
+    assertThat(
+            adminRows.stream()
+                .allMatch(
+                    r ->
+                        r.getAppliedBy()
+                            .equals(Optional.of("lock-sa@example.iam.gserviceaccount.com"))))
+        .isTrue();
+    assertThat(
+            adminRows.stream()
+                .allMatch(r -> r.getReason().equals(Optional.of("Administrative lock"))))
+        .isTrue();
+  }
+
+  @Test
+  void testExtractVerifiedEmailFromOidcToken() throws Exception {
+    TokenVerifier verifier = mock(TokenVerifier.class);
+    command.oauthClientId = "test-client-id";
+    command.oidcTokenVerifier = verifier;
+
+    Payload validPayload = new Payload();
+    validPayload.set("email", "operator@example.com");
+    validPayload.set("email_verified", true);
+    when(verifier.verify("valid-jwt"))
+        .thenReturn(new JsonWebSignature(new Header(), validPayload, new byte[0], new byte[0]));
+
+    Payload unverifiedPayload = new Payload();
+    unverifiedPayload.set("email", "operator@example.com");
+    unverifiedPayload.set("email_verified", false);
+    when(verifier.verify("unverified-jwt"))
+        .thenReturn(
+            new JsonWebSignature(new Header(), unverifiedPayload, new byte[0], new byte[0]));
+
+    Payload missingEmailVerifiedPayload = new Payload();
+    missingEmailVerifiedPayload.set("email", "operator@example.com");
+    when(verifier.verify("missing-verified-jwt"))
+        .thenReturn(
+            new JsonWebSignature(
+                new Header(), missingEmailVerifiedPayload, new byte[0], new byte[0]));
+
+    Payload stringEmailVerifiedPayload = new Payload();
+    stringEmailVerifiedPayload.set("email", "operator@example.com");
+    stringEmailVerifiedPayload.set("email_verified", "true");
+    when(verifier.verify("string-verified-jwt"))
+        .thenReturn(
+            new JsonWebSignature(
+                new Header(), stringEmailVerifiedPayload, new byte[0], new byte[0]));
+
+    Payload nonStringEmailPayload = new Payload();
+    nonStringEmailPayload.set("email", true);
+    nonStringEmailPayload.set("email_verified", true);
+    when(verifier.verify("non-string-jwt"))
+        .thenReturn(
+            new JsonWebSignature(new Header(), nonStringEmailPayload, new byte[0], new byte[0]));
+
+    when(verifier.verify("bad-sig-jwt")).thenThrow(new VerificationException("bad signature"));
+
+    assertThat(command.extractVerifiedEmailFromOidcToken("valid-jwt"))
+        .hasValue("operator@example.com");
+    assertThat(command.extractVerifiedEmailFromOidcToken("unverified-jwt")).isEmpty();
+    assertThat(command.extractVerifiedEmailFromOidcToken("missing-verified-jwt")).isEmpty();
+    assertThat(command.extractVerifiedEmailFromOidcToken("string-verified-jwt")).isEmpty();
+    assertThat(command.extractVerifiedEmailFromOidcToken("non-string-jwt")).isEmpty();
+    assertThat(command.extractVerifiedEmailFromOidcToken("bad-sig-jwt")).isEmpty();
+    assertThat(command.extractVerifiedEmailFromOidcToken(null)).isEmpty();
   }
 }

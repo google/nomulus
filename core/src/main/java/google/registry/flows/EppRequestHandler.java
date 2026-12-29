@@ -28,6 +28,7 @@ import google.registry.request.Response;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.StopwatchLogger;
 import jakarta.inject.Inject;
+import javax.annotation.Nullable;
 
 /** Handle an EPP request and response. */
 public class EppRequestHandler {
@@ -51,10 +52,35 @@ public class EppRequestHandler {
       boolean isDryRun,
       boolean isSuperuser,
       byte[] inputXmlBytes) {
+    executeEpp(
+        sessionMetadata,
+        credentials,
+        eppRequestSource,
+        isDryRun,
+        isSuperuser,
+        inputXmlBytes,
+        /* actorEmail= */ null);
+  }
+
+  /** Handle an EPP request with optional actor attribution and write out a servlet response. */
+  public void executeEpp(
+      SessionMetadata sessionMetadata,
+      TransportCredentials credentials,
+      EppRequestSource eppRequestSource,
+      boolean isDryRun,
+      boolean isSuperuser,
+      byte[] inputXmlBytes,
+      @Nullable String actorEmail) {
     try {
       EppOutput eppOutput =
           eppController.handleEppCommand(
-              sessionMetadata, credentials, eppRequestSource, isDryRun, isSuperuser, inputXmlBytes);
+              sessionMetadata,
+              credentials,
+              eppRequestSource,
+              isDryRun,
+              isSuperuser,
+              inputXmlBytes,
+              actorEmail);
       response.setContentType(APPLICATION_EPP_XML);
       final StopwatchLogger stopwatch = new StopwatchLogger();
       byte[] eppResponseXmlBytes = marshalWithLenientRetry(eppOutput);

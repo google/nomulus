@@ -22,6 +22,7 @@ import static google.registry.model.eppcommon.StatusValue.PENDING_TRANSFER;
 import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
 import static google.registry.model.eppcommon.StatusValue.SERVER_RENEW_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTlds;
 import static google.registry.testing.DatabaseHelper.deleteTestDomain;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
@@ -45,6 +46,8 @@ import google.registry.groups.GmailClient;
 import google.registry.model.console.User;
 import google.registry.model.console.UserRoles;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.host.Host;
@@ -573,6 +576,39 @@ public class RelockDomainActionTest {
     assertNonRetryableFailure(
         "Domain example.tld has been transferred from registrar TheRegistrar to registrar"
             + " NewRegistrar since the unlock.");
+  }
+
+  @Test
+  void testFailure_nonSuperuserRelock_blockedDefensivelyByAdminServerStatus() throws Exception {
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        Instant.parse("2015-05-18T12:34:56Z"),
+                        "Hold")));
+    assertNonRetryableFailure(
+        "Domain example.tld cannot be re-locked while admin server statuses are present.");
+  }
+
+  @Test
+  void testSuccess_superuserRelock_shadowWritesAdminServerStatusAsSystem() throws Exception {
+    RegistryLock adminUnlock = createAdminUnlock();
+    runRelock(adminUnlock);
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId())))
+        .containsExactlyElementsIn(REGISTRY_LOCK_STATUSES);
+    assertThat(
+            tm()
+                .transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()))
+                .stream()
+                .allMatch(row -> row.getAppliedBy().equals(Optional.of("SYSTEM"))))
+        .isTrue();
   }
 
   private RegistryLock createCliAdminUnlockWithNullEmail() {

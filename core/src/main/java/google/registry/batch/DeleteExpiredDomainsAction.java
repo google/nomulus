@@ -194,7 +194,8 @@ public class DeleteExpiredDomainsAction implements Runnable {
                           true,
                           deleteXmlTmpl
                               .replace("%DOMAIN%", transDomain.getDomainName())
-                              .getBytes(UTF_8)));
+                              .getBytes(UTF_8),
+                          "SYSTEM"));
                 });
 
     if (eppOutput.isPresent()) {

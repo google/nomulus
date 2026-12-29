@@ -22,12 +22,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dagger.Component;
 import google.registry.flows.FlowComponent.FlowComponentModule;
+import google.registry.flows.FlowModule.ActorEmail;
 import google.registry.model.eppinput.EppInput;
 import google.registry.persistence.transaction.DatabaseException;
 import google.registry.persistence.transaction.JpaTestExtensions;
 import google.registry.persistence.transaction.JpaTestExtensions.JpaIntegrationTestExtension;
 import google.registry.persistence.transaction.JpaTransactionManager;
 import google.registry.testing.EppLoader;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
@@ -74,10 +76,41 @@ public class FlowModuleTest {
         .contains("cannot execute INSERT in a read-only transaction");
   }
 
+  @Test
+  void testProvideActorEmail() throws EppException {
+    EppInput eppInput = getEppInput("domain_check.xml");
+    assertThat(
+            DaggerFlowModuleTest_FlowModuleTestComponent.builder()
+                .flowModule(
+                    new FlowModule.Builder()
+                        .setEppInput(eppInput)
+                        .setActorEmail("admin@example.com")
+                        .build())
+                .build()
+                .actorEmail())
+        .hasValue("admin@example.com");
+    assertThat(
+            DaggerFlowModuleTest_FlowModuleTestComponent.builder()
+                .flowModule(
+                    new FlowModule.Builder().setEppInput(eppInput).setActorEmail(" ").build())
+                .build()
+                .actorEmail())
+        .isEmpty();
+    assertThat(
+            DaggerFlowModuleTest_FlowModuleTestComponent.builder()
+                .flowModule(new FlowModule.Builder().setEppInput(eppInput).build())
+                .build()
+                .actorEmail())
+        .isEmpty();
+  }
+
   @FlowScope
   @Component(modules = {FlowModule.class, FlowComponentModule.class})
   public interface FlowModuleTestComponent {
     JpaTransactionManager jpaTm();
+
+    @ActorEmail
+    Optional<String> actorEmail();
 
     @Component.Builder
     interface Builder {
