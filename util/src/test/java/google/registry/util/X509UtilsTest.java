@@ -29,11 +29,13 @@ import static google.registry.util.X509Utils.formatHostnamesHeader;
 import static google.registry.util.X509Utils.getCertificateHash;
 import static google.registry.util.X509Utils.getDefaultTrustManager;
 import static google.registry.util.X509Utils.isValidCertificateHash;
+import static google.registry.util.X509Utils.loadCertificateChain;
 import static google.registry.util.X509Utils.normalizeCertificateHostname;
 import static google.registry.util.X509Utils.parseHostnamesHeader;
 import static google.registry.util.X509Utils.sanitizeForLog;
 import static google.registry.util.X509Utils.validateCertificateChain;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.time.ZoneOffset.UTC;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -52,6 +54,8 @@ import com.google.common.testing.TestLogHandler;
 import google.registry.util.X509Utils.CertificateChainValidationResult;
 import java.io.ByteArrayInputStream;
 import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
@@ -67,6 +71,7 @@ import java.security.spec.ECGenParameterSpec;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -105,6 +110,7 @@ import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 
 /** Unit tests for {@link X509Utils}. */
@@ -1645,5 +1651,40 @@ class X509UtilsTest {
     // Surrogate pair straddling maxLength - 3 must not be split into a lone high surrogate.
     String withSurrogateAtCut = "abcd\uD83D\uDE00xyz";
     assertThat(sanitizeForLog(withSurrogateAtCut, 8)).isEqualTo("abcd...");
+  }
+
+  @Test
+  void testLoadCertificateChain_singleAndMultiCertPemAndErrors(@TempDir Path tempDir)
+      throws Exception {
+    String leafPem = toPem(intermediateCa);
+    String chainPem = leafPem + toPem(rootCa.cert());
+
+    Path singleFile = tempDir.resolve("leaf.pem");
+    Files.writeString(singleFile, leafPem, US_ASCII);
+    assertThat(loadCertificateChain(singleFile)).containsExactly(intermediateCa);
+
+    Path chainFile = tempDir.resolve("fullchain.pem");
+    Files.writeString(chainFile, chainPem, US_ASCII);
+    assertThat(loadCertificateChain(chainFile))
+        .containsExactly(intermediateCa, rootCa.cert())
+        .inOrder();
+
+    CertificateParsingException emptyErr =
+        assertThrows(
+            CertificateParsingException.class,
+            () -> loadCertificateChain(new ByteArrayInputStream(new byte[0])));
+    assertThat(emptyErr).hasMessageThat().contains("No X509Certificate found.");
+
+    assertThrows(
+        CertificateParsingException.class,
+        () ->
+            loadCertificateChain(
+                new ByteArrayInputStream("not a pem certificate".getBytes(US_ASCII))));
+  }
+
+  private static String toPem(X509Certificate cert) throws CertificateException {
+    return "-----BEGIN CERTIFICATE-----\n"
+        + Base64.getMimeEncoder(64, "\n".getBytes(US_ASCII)).encodeToString(cert.getEncoded())
+        + "\n-----END CERTIFICATE-----\n";
   }
 }
