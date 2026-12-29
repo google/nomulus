@@ -14,10 +14,12 @@
 
 package google.registry.flows.domain;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.dns.DnsUtils.requestDomainDnsRefresh;
 import static google.registry.flows.FlowUtils.createHistoryEntryId;
 import static google.registry.flows.FlowUtils.validateRegistrarIsLoggedIn;
 import static google.registry.flows.ResourceFlowUtils.loadAndVerifyExistence;
+import static google.registry.flows.ResourceFlowUtils.verifyNoDisallowedStatuses;
 import static google.registry.flows.ResourceFlowUtils.verifyOptionalAuthInfo;
 import static google.registry.flows.ResourceFlowUtils.verifyResourceOwnership;
 import static google.registry.flows.domain.DomainFlowUtils.checkAllowedAccessToTld;
@@ -58,6 +60,7 @@ import google.registry.model.domain.metadata.MetadataExtension;
 import google.registry.model.domain.rgp.GracePeriodStatus;
 import google.registry.model.domain.rgp.RgpUpdateExtension;
 import google.registry.model.eppcommon.AuthInfo;
+import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.eppinput.EppInput;
 import google.registry.model.eppinput.ResourceCommand;
 import google.registry.model.eppoutput.EppResponse;
@@ -97,6 +100,7 @@ import org.joda.money.Money;
  * @error {@link google.registry.flows.FlowUtils.UnknownCurrencyEppException}
  * @error {@link google.registry.flows.ResourceFlowUtils.ResourceDoesNotExistException}
  * @error {@link google.registry.flows.ResourceFlowUtils.ResourceNotOwnedException}
+ * @error {@link google.registry.flows.exceptions.ResourceStatusProhibitsOperationException}
  * @error {@link DomainFlowUtils.CurrencyUnitMismatchException}
  * @error {@link DomainFlowUtils.CurrencyValueScaleException}
  * @error {@link DomainFlowUtils.FeesMismatchException}
@@ -111,6 +115,12 @@ import org.joda.money.Money;
  */
 @ReportingSpec(ActivityReportField.DOMAIN_RGP_RESTORE_REQUEST)
 public final class DomainRestoreRequestFlow implements MutatingFlow {
+
+  private static final ImmutableSet<StatusValue> RESTORE_DISALLOWED_SERVER_STATUSES =
+      ImmutableSet.of(
+          StatusValue.SERVER_DELETE_PROHIBITED,
+          StatusValue.SERVER_RENEW_PROHIBITED,
+          StatusValue.SERVER_UPDATE_PROHIBITED);
 
   @Inject ResourceCommand resourceCommand;
   @Inject ExtensionManager extensionManager;
@@ -218,6 +228,7 @@ public final class DomainRestoreRequestFlow implements MutatingFlow {
     verifyOptionalAuthInfo(authInfo, existingDomain);
     if (!isSuperuser) {
       verifyResourceOwnership(registrarId, existingDomain);
+      verifyNoDisallowedStatuses(existingDomain, RESTORE_DISALLOWED_SERVER_STATUSES);
       verifyPremiumNameIsNotBlocked(targetId, now, registrarId);
       checkAllowedAccessToTld(registrarId, existingDomain.getTld());
       checkHasBillingAccount(registrarId, existingDomain.getTld());
@@ -240,11 +251,15 @@ public final class DomainRestoreRequestFlow implements MutatingFlow {
       PollMessage.Autorenew autorenewPollMessage,
       Instant now,
       String registrarId) {
+    ImmutableSet<StatusValue> preservedServerStatuses =
+        existingDomain.getStatusValues().stream()
+            .filter(StatusValue::isServerSettable)
+            .collect(toImmutableSet());
     return existingDomain
         .asBuilder()
         .setRegistrationExpirationTime(newExpirationTime)
         .setDeletionTime(END_INSTANT)
-        .setStatusValues(null)
+        .setStatusValues(preservedServerStatuses.isEmpty() ? null : preservedServerStatuses)
         .setGracePeriods(null)
         .setDeletePollMessage(null)
         .setAutorenewBillingEvent(autorenewEvent.createVKey())

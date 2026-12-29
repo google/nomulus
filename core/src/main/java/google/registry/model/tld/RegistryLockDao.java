@@ -192,6 +192,27 @@ public final class RegistryLockDao {
     closeOpenLocksForRepoId(repoId, Optional.of(excludedRevisionId), now, relock);
   }
 
+  /**
+   * Clears pending lock and unlock actions for the given domain repo ID when entering pending
+   * delete.
+   *
+   * <p>Unverified pending lock requests ({@code lockCompletionTime == null}) are deleted, while
+   * open verified locks remain open with any in-flight {@code unlockRequestTime} and {@code
+   * relockDuration} cleared so pre-delete unlock codes cannot be redeemed during pending delete or
+   * after restore.
+   */
+  public static void clearPendingLockActionsForRepoId(String repoId) {
+    tm().assertInTransaction();
+    checkNotNull(repoId, "Null repo ID");
+    for (RegistryLock lock : getOpenLocksByRepoId(repoId, Optional.empty())) {
+      if (lock.getLockCompletionTime().isEmpty()) {
+        tm().delete(lock);
+      } else if (lock.getUnlockRequestTime().isPresent() || lock.getRelockDuration().isPresent()) {
+        save(lock.asBuilder().setUnlockRequestTime(null).setRelockDuration(null).build());
+      }
+    }
+  }
+
   private static void closeOpenLocksForRepoId(
       String repoId,
       Optional<Long> excludedRevisionId,

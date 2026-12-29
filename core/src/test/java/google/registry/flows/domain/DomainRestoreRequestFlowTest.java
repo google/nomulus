@@ -29,6 +29,9 @@ import static google.registry.testing.DatabaseHelper.persistReservedList;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DomainSubject.assertAboutDomains;
 import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptions;
+import static google.registry.testing.SqlHelper.getRegistryLockByRevisionId;
+import static google.registry.testing.SqlHelper.saveRegistryLock;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.DateTimeUtils.END_INSTANT;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.minusDays;
@@ -62,6 +65,7 @@ import google.registry.flows.domain.DomainFlowUtils.RegistrarMustBeActiveForThis
 import google.registry.flows.domain.DomainFlowUtils.UnsupportedFeeAttributeException;
 import google.registry.flows.domain.DomainRestoreRequestFlow.DomainNotEligibleForRestoreException;
 import google.registry.flows.domain.DomainRestoreRequestFlow.RestoreCommandIncludesChangesException;
+import google.registry.flows.exceptions.ResourceStatusProhibitsOperationException;
 import google.registry.model.billing.BillingBase.Flag;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingEvent;
@@ -69,6 +73,7 @@ import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
+import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.rgp.GracePeriodStatus;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.poll.PollMessage;
@@ -86,6 +91,8 @@ import java.util.Optional;
 import org.joda.money.Money;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** Unit tests for {@link DomainRestoreRequestFlow}. */
 class DomainRestoreRequestFlowTest extends ResourceFlowTestCase<DomainRestoreRequestFlow, Domain> {
@@ -889,5 +896,70 @@ class DomainRestoreRequestFlowTest extends ResourceFlowTestCase<DomainRestoreReq
     EppException thrown =
         assertThrows(UnknownCurrencyEppException.class, this::persistPendingDeleteDomain);
     assertAboutEppExceptions().that(thrown).marshalsToXml();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = StatusValue.class,
+      names = {"SERVER_DELETE_PROHIBITED", "SERVER_RENEW_PROHIBITED", "SERVER_UPDATE_PROHIBITED"})
+  void testFailure_disallowedServerStatus_prohibitsNonSuperuserRestore(StatusValue statusValue)
+      throws Exception {
+    Domain domain = persistPendingDeleteDomain();
+    persistResource(domain.asBuilder().addStatusValue(statusValue).build());
+    EppException thrown =
+        assertThrows(ResourceStatusProhibitsOperationException.class, this::runFlow);
+    assertThat(thrown).hasMessageThat().contains(statusValue.getXmlName());
+    assertAboutEppExceptions().that(thrown).marshalsToXml();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = StatusValue.class,
+      names = {"SERVER_HOLD", "SERVER_TRANSFER_PROHIBITED"})
+  void testSuccess_nonSuperuserRestore_preservesAllowedServerStatus(StatusValue statusValue)
+      throws Exception {
+    Domain domain = persistPendingDeleteDomain();
+    persistResource(domain.asBuilder().addStatusValue(statusValue).build());
+    runFlowAssertResponse(loadFile("generic_success_response.xml"));
+    assertAboutDomains()
+        .that(reloadResourceByForeignKey())
+        .hasExactlyStatusValues(StatusValue.INACTIVE, statusValue);
+  }
+
+  @Test
+  void testSuccess_superuserRestore_preservesServerSettableStatusesAndVerifiedLock()
+      throws Exception {
+    Domain domain = persistPendingDeleteDomain();
+    persistResource(
+        domain
+            .asBuilder()
+            .addStatusValues(REGISTRY_LOCK_STATUSES)
+            .addStatusValue(StatusValue.SERVER_HOLD)
+            .build());
+    RegistryLock verifiedLock =
+        saveRegistryLock(
+            new RegistryLock.Builder()
+                .setRepoId(domain.getRepoId())
+                .setDomainName(domain.getDomainName())
+                .setRegistrarId("TheRegistrar")
+                .setRegistryLockEmail("user@theregistrar.com")
+                .setVerificationCode("code1")
+                .setLockCompletionTime(Instant.parse("2000-06-06T22:00:00Z"))
+                .build());
+    runFlowAssertResponse(
+        CommitMode.LIVE, UserPrivileges.SUPERUSER, loadFile("generic_success_response.xml"));
+    assertAboutDomains()
+        .that(reloadResourceByForeignKey())
+        .hasExactlyStatusValues(
+            StatusValue.INACTIVE,
+            StatusValue.SERVER_HOLD,
+            StatusValue.SERVER_DELETE_PROHIBITED,
+            StatusValue.SERVER_TRANSFER_PROHIBITED,
+            StatusValue.SERVER_UPDATE_PROHIBITED);
+    assertThat(
+            getRegistryLockByRevisionId(verifiedLock.getRevisionId())
+                .get()
+                .getUnlockCompletionTime())
+        .isEmpty();
   }
 }

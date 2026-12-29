@@ -50,6 +50,8 @@ import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.DomainSubject.assertAboutDomains;
 import static google.registry.testing.EppExceptionSubject.assertAboutEppExceptions;
 import static google.registry.testing.HistoryEntrySubject.assertAboutHistoryEntries;
+import static google.registry.testing.SqlHelper.getRegistryLockByRevisionId;
+import static google.registry.testing.SqlHelper.saveRegistryLock;
 import static google.registry.util.DateTimeUtils.END_INSTANT;
 import static google.registry.util.DateTimeUtils.START_INSTANT;
 import static google.registry.util.DateTimeUtils.minusDays;
@@ -89,6 +91,7 @@ import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
+import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.rgp.GracePeriodStatus;
 import google.registry.model.eppcommon.ProtocolDefinition.ServiceExtension;
 import google.registry.model.eppcommon.StatusValue;
@@ -1407,5 +1410,98 @@ class DomainDeleteFlowTest extends ResourceFlowTestCase<DomainDeleteFlow, Domain
         GracePeriod.forBillingEvent(GracePeriodStatus.ADD, domain.getRepoId(), graceBillingEvent));
     clock.advanceOneMilli();
     runFlowAssertResponse(loadFile("domain_delete_response_fee_free_grace_v12.xml"));
+  }
+
+  @Test
+  void testSuccess_rgpDelete_preservesServerStatusesAndVerifiedLocksClearsPendingActions()
+      throws Exception {
+    setUpSuperuserDelete("15", "4");
+    persistResource(
+        domain
+            .asBuilder()
+            .addStatusValues(
+                ImmutableSet.of(
+                    StatusValue.SERVER_HOLD,
+                    StatusValue.SERVER_DELETE_PROHIBITED,
+                    StatusValue.SERVER_TRANSFER_PROHIBITED,
+                    StatusValue.SERVER_UPDATE_PROHIBITED,
+                    StatusValue.CLIENT_HOLD))
+            .build());
+    RegistryLock verifiedLock =
+        saveRegistryLock(
+            new RegistryLock.Builder()
+                .setRepoId(domain.getRepoId())
+                .setDomainName(domain.getDomainName())
+                .setRegistrarId("TheRegistrar")
+                .setRegistryLockEmail("user@theregistrar.com")
+                .setVerificationCode("code1")
+                .setLockCompletionTime(TIME_BEFORE_FLOW)
+                .setUnlockRequestTime(TIME_BEFORE_FLOW)
+                .setRelockDuration(Duration.ofHours(6))
+                .build());
+    RegistryLock pendingLock = saveDomainLock("code2", /* verified= */ false);
+    Instant deleteTime = TIME_BEFORE_FLOW.plusMillis(1);
+    clock.setTo(deleteTime);
+
+    runFlowAssertResponse(
+        CommitMode.LIVE, UserPrivileges.SUPERUSER, loadFile("domain_delete_response_pending.xml"));
+
+    assertAboutDomains()
+        .that(reloadResourceByForeignKey())
+        .hasExactlyStatusValues(
+            StatusValue.INACTIVE,
+            StatusValue.PENDING_DELETE,
+            StatusValue.SERVER_HOLD,
+            StatusValue.SERVER_DELETE_PROHIBITED,
+            StatusValue.SERVER_TRANSFER_PROHIBITED,
+            StatusValue.SERVER_UPDATE_PROHIBITED);
+    RegistryLock reloadedVerified = reloadLock(verifiedLock);
+    assertThat(reloadedVerified.getUnlockCompletionTime()).isEmpty();
+    assertThat(reloadedVerified.getUnlockRequestTime()).isEmpty();
+    assertThat(reloadedVerified.getRelockDuration()).isEmpty();
+    assertThat(getRegistryLockByRevisionId(pendingLock.getRevisionId())).isEmpty();
+  }
+
+  @Test
+  void testSuccess_immediateDelete_closesVerifiedAndDeletesUnverifiedLocks() throws Exception {
+    setUpSuperuserDelete("0", "0");
+    RegistryLock openLock = saveDomainLock("code1", /* verified= */ true);
+    RegistryLock pendingLock = saveDomainLock("code2", /* verified= */ false);
+    Instant deleteTime = TIME_BEFORE_FLOW.plusMillis(1);
+    clock.setTo(deleteTime);
+
+    runFlowAssertResponse(
+        CommitMode.LIVE, UserPrivileges.SUPERUSER, loadFile("generic_success_response.xml"));
+
+    assertThat(reloadResourceByForeignKey()).isNull();
+    assertThat(reloadLock(openLock).getUnlockCompletionTime()).hasValue(deleteTime);
+    assertThat(getRegistryLockByRevisionId(pendingLock.getRevisionId())).isEmpty();
+  }
+
+  private void setUpSuperuserDelete(String rgpDays, String pendingDeleteDays) throws Exception {
+    eppRequestSource = EppRequestSource.TOOL;
+    setEppInput(
+        "domain_delete_superuser_extension.xml",
+        ImmutableMap.of(
+            "REDEMPTION_GRACE_PERIOD_DAYS", rgpDays, "PENDING_DELETE_DAYS", pendingDeleteDays));
+    setUpSuccessfulTest();
+  }
+
+  private RegistryLock saveDomainLock(String verificationCode, boolean verified) {
+    RegistryLock.Builder builder =
+        new RegistryLock.Builder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName(domain.getDomainName())
+            .setRegistrarId("TheRegistrar")
+            .setRegistryLockEmail("user@theregistrar.com")
+            .setVerificationCode(verificationCode);
+    if (verified) {
+      builder.setLockCompletionTime(TIME_BEFORE_FLOW);
+    }
+    return saveRegistryLock(builder.build());
+  }
+
+  private static RegistryLock reloadLock(RegistryLock lock) {
+    return getRegistryLockByRevisionId(lock.getRevisionId()).get();
   }
 }

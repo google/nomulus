@@ -453,6 +453,54 @@ public final class RegistryLockDaoTest extends EntityTestCase {
     assertThat(unlockTimeOf(excludedLock)).isEmpty();
   }
 
+  @Test
+  void testClearPendingLockActionsForRepoId_deletesUnverifiedAndClearsPendingUnlocks() {
+    Instant earlier = fakeClock.now();
+    RegistryLock openVerifiedWithPendingUnlock =
+        saveRegistryLock(
+            createLock()
+                .asBuilder()
+                .isSuperuser(false)
+                .setRegistryLockEmail("user@example.com")
+                .setLockCompletionTime(earlier)
+                .setUnlockRequestTime(earlier)
+                .setRelockDuration(Duration.ofHours(6))
+                .build());
+    RegistryLock openVerifiedWithoutPendingUnlock =
+        saveRegistryLock(
+            createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY").setLockCompletionTime(earlier).build());
+    RegistryLock openUnverified =
+        saveRegistryLock(
+            createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY")
+                .isSuperuser(false)
+                .setRegistryLockEmail("user@example.com")
+                .build());
+    RegistryLock otherRepoUnverified =
+        saveRegistryLock(
+            createLock("444444444ABCDEFGHJKLMNPQRSTUVWXY")
+                .setRepoId("otherRepoId")
+                .setDomainName("other.test")
+                .isSuperuser(false)
+                .setRegistryLockEmail("user@example.com")
+                .build());
+
+    fakeClock.advanceOneMilli();
+    tm().transact(() -> RegistryLockDao.clearPendingLockActionsForRepoId("repoId"));
+
+    RegistryLock reloadedVerified =
+        getRegistryLockByRevisionId(openVerifiedWithPendingUnlock.getRevisionId()).get();
+    assertThat(reloadedVerified.getUnlockCompletionTime()).isEmpty();
+    assertThat(reloadedVerified.getUnlockRequestTime()).isEmpty();
+    assertThat(reloadedVerified.getRelockDuration()).isEmpty();
+    RegistryLock reloadedUntouched =
+        getRegistryLockByRevisionId(openVerifiedWithoutPendingUnlock.getRevisionId()).get();
+    assertThat(reloadedUntouched.getLockCompletionTime()).hasValue(earlier);
+    assertThat(reloadedUntouched.getLastUpdateTime()).isEqualTo(earlier);
+    assertThat(reloadedUntouched.getUnlockCompletionTime()).isEmpty();
+    assertThat(getRegistryLockByRevisionId(openUnverified.getRevisionId())).isEmpty();
+    assertThat(getRegistryLockByRevisionId(otherRepoUnverified.getRevisionId())).isPresent();
+  }
+
   private static Optional<Instant> unlockTimeOf(RegistryLock lock) {
     return getRegistryLockByRevisionId(lock.getRevisionId()).get().getUnlockCompletionTime();
   }
