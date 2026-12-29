@@ -15,16 +15,23 @@
 package google.registry.ui.server.console;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static google.registry.model.console.ConsolePermission.DOWNLOAD_DOMAINS;
 import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.gson.annotations.Expose;
 import google.registry.model.CreateAutoTimestamp;
 import google.registry.model.console.User;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
+import google.registry.model.eppcommon.StatusValue;
 import google.registry.request.Action;
 import google.registry.request.Action.Service;
 import google.registry.request.Parameter;
@@ -33,6 +40,7 @@ import jakarta.inject.Inject;
 import jakarta.persistence.TypedQuery;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /** Returns a (paginated) list of domains for a particular registrar. */
@@ -111,13 +119,25 @@ public class ConsoleDomainListAction extends ConsoleApiAction {
             .setFirstResult(numResultsToSkip)
             .setMaxResults(resultsPerPage)
             .getResultList();
+    ImmutableMap<String, ImmutableSortedSet<StatusValue>> adminStatusesByRepoId =
+        DomainAdminServerStatusDao.loadStatusesByDomainRepoIds(
+            domains.stream().map(Domain::getRepoId).collect(toImmutableList()));
+    ImmutableMap<String, ImmutableList<StatusValue>> adminServerStatusesByDomain =
+        domains.stream()
+            .filter(domain -> adminStatusesByRepoId.containsKey(domain.getRepoId()))
+            .collect(
+                toImmutableMap(
+                    Domain::getDomainName,
+                    domain -> adminStatusesByRepoId.get(domain.getRepoId()).asList()));
 
     consoleApiParams
         .response()
         .setPayload(
             consoleApiParams
                 .gson()
-                .toJson(new DomainListResult(domains, checkpoint, actualTotalResults)));
+                .toJson(
+                    new DomainListResult(
+                        domains, checkpoint, actualTotalResults, adminServerStatusesByDomain)));
     consoleApiParams.response().setStatus(SC_OK);
   }
 
@@ -147,11 +167,21 @@ public class ConsoleDomainListAction extends ConsoleApiAction {
     @Expose List<Domain> domains;
     @Expose Instant checkpointTime;
     @Expose long totalResults;
+    @Expose Map<String, List<StatusValue>> adminServerStatusesByDomain;
 
-    private DomainListResult(List<Domain> domains, Instant checkpointTime, long totalResults) {
+    private DomainListResult(
+        List<Domain> domains,
+        Instant checkpointTime,
+        long totalResults,
+        Map<String, ? extends List<StatusValue>> adminServerStatusesByDomain) {
       this.domains = domains;
       this.checkpointTime = checkpointTime;
       this.totalResults = totalResults;
+      this.adminServerStatusesByDomain =
+          ImmutableMap.copyOf(
+              adminServerStatusesByDomain.entrySet().stream()
+                  .collect(
+                      toImmutableMap(Map.Entry::getKey, e -> ImmutableList.copyOf(e.getValue()))));
     }
   }
 }

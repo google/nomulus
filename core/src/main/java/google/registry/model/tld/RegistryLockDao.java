@@ -238,6 +238,46 @@ public final class RegistryLockDao {
     }
   }
 
+  /**
+   * Returns all open {@link RegistryLock} rows (those with a null {@code unlockCompletionTime}) for
+   * the given domain repo ID.
+   */
+  public static ImmutableList<RegistryLock> getOpenLocksByRepoId(String repoId) {
+    checkNotNull(repoId, "Null repo ID");
+    return getOpenLocksByRepoId(repoId, Optional.empty());
+  }
+
+  /**
+   * Closes all open superuser {@link RegistryLock} rows for the given domain repo ID without
+   * touching non-superuser locks. Verified superuser locks are closed at {@code now} with pending
+   * unlock metadata cleared, and unverified superuser lock requests are deleted.
+   *
+   * @return the number of superuser lock rows closed or deleted
+   */
+  public static int closeOpenSuperuserLocksForRepoId(String repoId, Instant now) {
+    tm().assertInTransaction();
+    checkNotNull(repoId, "Null repo ID");
+    checkNotNull(now, "Null close time");
+    int count = 0;
+    for (RegistryLock lock : getOpenLocksByRepoId(repoId, Optional.empty())) {
+      if (!lock.isSuperuser()) {
+        continue;
+      }
+      if (lock.getLockCompletionTime().isEmpty()) {
+        tm().delete(lock);
+      } else {
+        save(
+            lock.asBuilder()
+                .setUnlockCompletionTime(now)
+                .setUnlockRequestTime(null)
+                .setRelockDuration(null)
+                .build());
+      }
+      count++;
+    }
+    return count;
+  }
+
   private static ImmutableList<RegistryLock> getOpenLocksByRepoId(
       String repoId, Optional<Long> excludedRevisionId) {
     tm().assertInTransaction();

@@ -19,9 +19,11 @@ import static google.registry.model.domain.rgp.GracePeriodStatus.AUTO_RENEW;
 import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
 import static google.registry.model.eppcommon.StatusValue.SERVER_DELETE_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
+import static google.registry.model.eppcommon.StatusValue.SERVER_RENEW_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_TRANSFER_PROHIBITED;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_CREATE;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
@@ -40,6 +42,8 @@ import google.registry.model.billing.BillingBase.Flag;
 import google.registry.model.billing.BillingBase.Reason;
 import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.eppcommon.StatusValue;
@@ -48,6 +52,7 @@ import google.registry.persistence.VKey;
 import google.registry.testing.DatabaseHelper;
 import google.registry.util.CapturingLogHandler;
 import google.registry.util.JdkLoggerConfig;
+import java.time.Instant;
 import java.util.logging.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -843,5 +848,232 @@ class UpdateDomainCommandTest extends EppToolCommandTestCase<UpdateDomainCommand
         .contains(
             "If you provide the ds_records or clear_ds_records flags, "
                 + "you cannot use the add_ds_records and remove_ds_records flags.");
+  }
+
+  @Test
+  void testSuccess_setStatuses_diffsServerStatusesAgainstAdminTableWhenPresent() throws Exception {
+    Host host = persistActiveHost("ns1.zdns.google");
+    persistResource(
+        domain
+            .asBuilder()
+            .setNameservers(ImmutableSet.of(host.createVKey()))
+            .setStatusValues(
+                ImmutableSet.of(
+                    StatusValue.CLIENT_HOLD,
+                    SERVER_HOLD,
+                    SERVER_DELETE_PROHIBITED,
+                    SERVER_TRANSFER_PROHIBITED,
+                    SERVER_UPDATE_PROHIBITED))
+            .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        Instant.parse("2022-09-01T00:00:00.000Z"),
+                        "hold")));
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--superuser",
+        "--force_update_prohibited",
+        "--reason=Clear serverHold only",
+        "--registrar_request=false",
+        "--statuses=clientHold",
+        "example.tld");
+
+    eppVerifier
+        .expectSuperuser()
+        .verifySentContents(
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
+              <command>
+                <update>
+                  <domain:update xmlns:domain="urn:ietf:params:xml:ns:domain-1.0">
+                    <domain:name>example.tld</domain:name>
+                    <domain:rem>
+                      <domain:status s="serverHold"/>
+                    </domain:rem>
+                  </domain:update>
+                </update>
+                <extension>
+                  <metadata:metadata xmlns:metadata="urn:google:params:xml:ns:metadata-1.0">
+                    <metadata:reason>Clear serverHold only</metadata:reason>
+                    <metadata:requestedByRegistrar>false</metadata:requestedByRegistrar>
+                  </metadata:metadata>
+                </extension>
+                <clTRID>RegistryTool</clTRID>
+              </command>
+            </epp>
+            """)
+        .verifyNoMoreSent();
+  }
+
+  @Test
+  void testFailure_setStatuses_withAdminRow_stillRejectsLockStatusRemovalUnderForce() {
+    persistResource(
+        domain
+            .asBuilder()
+            .setStatusValues(ImmutableSet.of(SERVER_HOLD, SERVER_UPDATE_PROHIBITED))
+            .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.saveAll(
+                    ImmutableSet.of(
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_HOLD,
+                            "admin@example.com",
+                            Instant.parse("2022-09-01T00:00:00.000Z"),
+                            "hold"),
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_UPDATE_PROHIBITED,
+                            "admin@example.com",
+                            Instant.parse("2022-09-01T00:00:00.000Z"),
+                            "lock"))));
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommandForced(
+                    "--client=NewRegistrar",
+                    "--superuser",
+                    "--force_update_prohibited",
+                    "--reason=Attempt remove lock",
+                    "--registrar_request=false",
+                    "--statuses=serverHold",
+                    "example.tld"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .contains("Cannot remove registry lock statuses ([SERVER_UPDATE_PROHIBITED])");
+  }
+
+  @Test
+  void testSuccess_setStatuses_skipsAlreadyPresentServerStatusesNotInAdminTable() throws Exception {
+    Host host = persistActiveHost("ns1.zdns.google");
+    persistResource(
+        domain
+            .asBuilder()
+            .setNameservers(ImmutableSet.of(host.createVKey()))
+            .setStatusValues(
+                ImmutableSet.of(
+                    SERVER_HOLD,
+                    SERVER_DELETE_PROHIBITED,
+                    SERVER_TRANSFER_PROHIBITED,
+                    SERVER_UPDATE_PROHIBITED))
+            .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        Instant.parse("2022-09-01T00:00:00.000Z"),
+                        "hold")));
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--superuser",
+        "--force_update_prohibited",
+        "--reason=Add renew prohibited",
+        "--registrar_request=false",
+        "--statuses=serverHold,serverDeleteProhibited,serverTransferProhibited,"
+            + "serverUpdateProhibited,serverRenewProhibited",
+        "example.tld");
+
+    eppVerifier
+        .expectSuperuser()
+        .verifySentContents(
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
+              <command>
+                <update>
+                  <domain:update xmlns:domain="urn:ietf:params:xml:ns:domain-1.0">
+                    <domain:name>example.tld</domain:name>
+                    <domain:add>
+                      <domain:status s="serverRenewProhibited"/>
+                    </domain:add>
+                  </domain:update>
+                </update>
+                <extension>
+                  <metadata:metadata xmlns:metadata="urn:google:params:xml:ns:metadata-1.0">
+                    <metadata:reason>Add renew prohibited</metadata:reason>
+                    <metadata:requestedByRegistrar>false</metadata:requestedByRegistrar>
+                  </metadata:metadata>
+                </extension>
+                <clTRID>RegistryTool</clTRID>
+              </command>
+            </epp>
+            """)
+        .verifyNoMoreSent();
+  }
+
+  @Test
+  void testSuccess_setStatuses_skipsStaleAdminRowAbsentFromDomain() throws Exception {
+    Host host = persistActiveHost("ns1.zdns.google");
+    persistResource(
+        domain
+            .asBuilder()
+            .setNameservers(ImmutableSet.of(host.createVKey()))
+            .setStatusValues(ImmutableSet.of(StatusValue.CLIENT_HOLD, SERVER_HOLD))
+            .build());
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.saveAll(
+                    ImmutableSet.of(
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_HOLD,
+                            "admin@example.com",
+                            Instant.parse("2022-09-01T00:00:00.000Z"),
+                            "hold"),
+                        DomainAdminServerStatus.create(
+                            domain.getRepoId(),
+                            SERVER_RENEW_PROHIBITED,
+                            "admin@example.com",
+                            Instant.parse("2022-09-01T00:00:00.000Z"),
+                            "stale"))));
+
+    runCommandForced(
+        "--client=NewRegistrar",
+        "--superuser",
+        "--reason=Clear hold only",
+        "--registrar_request=false",
+        "--statuses=clientHold",
+        "example.tld");
+
+    eppVerifier
+        .expectSuperuser()
+        .verifySentContents(
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
+              <command>
+                <update>
+                  <domain:update xmlns:domain="urn:ietf:params:xml:ns:domain-1.0">
+                    <domain:name>example.tld</domain:name>
+                    <domain:rem>
+                      <domain:status s="serverHold"/>
+                    </domain:rem>
+                  </domain:update>
+                </update>
+                <extension>
+                  <metadata:metadata xmlns:metadata="urn:google:params:xml:ns:metadata-1.0">
+                    <metadata:reason>Clear hold only</metadata:reason>
+                    <metadata:requestedByRegistrar>false</metadata:requestedByRegistrar>
+                  </metadata:metadata>
+                </extension>
+                <clTRID>RegistryTool</clTRID>
+              </command>
+            </epp>
+            """)
+        .verifyNoMoreSent();
   }
 }

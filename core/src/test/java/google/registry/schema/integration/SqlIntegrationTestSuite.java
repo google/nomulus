@@ -28,6 +28,7 @@ import google.registry.model.common.FeatureFlagTest;
 import google.registry.model.console.ConsoleUpdateHistoryTest;
 import google.registry.model.console.PasswordResetRequestTest;
 import google.registry.model.console.UserTest;
+import google.registry.model.domain.DomainAdminServerStatusTest;
 import google.registry.model.domain.DomainSqlTest;
 import google.registry.model.domain.token.AllocationTokenTest;
 import google.registry.model.domain.token.BulkPricingPackageTest;
@@ -85,6 +86,7 @@ import org.junit.platform.suite.api.Suite;
   ConsoleUpdateHistoryTest.class,
   CursorTest.class,
   DnsRefreshRequestTest.class,
+  DomainAdminServerStatusTest.class,
   DomainSqlTest.class,
   DomainHistoryTest.class,
   FeatureFlagTest.class,

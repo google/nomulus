@@ -52,6 +52,8 @@ import google.registry.model.console.RegistrarRole;
 import google.registry.model.console.User;
 import google.registry.model.console.UserRoles;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.eppcommon.StatusValue;
@@ -91,6 +93,7 @@ public final class DomainLockUtilsTest {
 
   private static final String DOMAIN_NAME = "example.tld";
   private static final String POC_ID = "marla.singer@example.com";
+  private static final Instant ADMIN_STATUS_APPLIED_TIME = Instant.parse("2015-10-15T10:00:00Z");
 
   private static final User NON_ADMIN_USER =
       new User.Builder()
@@ -1504,5 +1507,107 @@ public final class DomainLockUtilsTest {
                         .build())
             .collect(Collectors.toSet());
     DatabaseHelper.assertBillingEvents(expectedEvents);
+  }
+
+  @Test
+  void testSuccess_adminLockAndUnlock_shadowDualWriteAdminServerStatus() {
+    domainLockUtils.administrativelyApplyLock(
+        DOMAIN_NAME, "adminreg", null, true, "admin@example.com", "Policy lock");
+
+    ImmutableList<DomainAdminServerStatus> adminRows =
+        tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()));
+    assertThat(adminRows.stream().map(DomainAdminServerStatus::getStatus))
+        .containsExactlyElementsIn(REGISTRY_LOCK_STATUSES);
+    assertThat(
+            adminRows.stream()
+                .allMatch(r -> r.getAppliedBy().equals(Optional.of("admin@example.com"))))
+        .isTrue();
+    assertThat(adminRows.stream().allMatch(r -> r.getReason().equals(Optional.of("Policy lock"))))
+        .isTrue();
+
+    // Preserve a non-lock SERVER_HOLD row while admin unlock deletes the 3 lock rows.
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        ADMIN_STATUS_APPLIED_TIME,
+                        "Hold")));
+    persistResource(loadByEntity(domain).asBuilder().addStatusValue(SERVER_HOLD).build());
+
+    domainLockUtils.administrativelyApplyUnlock(DOMAIN_NAME, "adminreg", true, Optional.empty());
+    assertThat(
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId())))
+        .containsExactly(SERVER_HOLD);
+  }
+
+  @Test
+  void testFailure_nonAdminLockAndUnlock_blockedDefensivelyByAdminServerStatus() {
+    // Even without SERVER_* on Domain.statuses, a DomainAdminServerStatus row blocks non-admin
+    // lock.
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_HOLD,
+                        "admin@example.com",
+                        ADMIN_STATUS_APPLIED_TIME,
+                        "Hold")));
+    assertCreateLockFails(
+        "TheRegistrar",
+        "Domain example.tld cannot be locked while admin server statuses are present");
+
+    // Non-admin unlock is also blocked when Domain has only REGISTRY_LOCK_STATUSES plus an admin
+    // row.
+    tm().transact(() -> DomainAdminServerStatusDao.deleteByDomainRepoId(domain.getRepoId()));
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_UPDATE_PROHIBITED,
+                        "admin@example.com",
+                        ADMIN_STATUS_APPLIED_TIME,
+                        "Admin lock")));
+    assertCreateUnlockFails(
+        "TheRegistrar",
+        false,
+        "Domain example.tld cannot be unlocked while admin server statuses are present");
+  }
+
+  @Test
+  void testSuccess_adminUnlockOfCustomerLockUnderSponsorRegistrar_deletesAdminLockRows() {
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        SERVER_UPDATE_PROHIBITED,
+                        "admin@example.com",
+                        ADMIN_STATUS_APPLIED_TIME,
+                        "Pre-existing admin lock row")));
+
+    domainLockUtils.administrativelyApplyUnlock(
+        DOMAIN_NAME, "TheRegistrar", true, Optional.empty());
+
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
+
+    // Subsequent non-admin lock succeeds cleanly once the phantom admin row is cleared.
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
   }
 }

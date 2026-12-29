@@ -20,11 +20,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import dagger.Module;
 import dagger.Provides;
+import google.registry.model.console.User;
 import google.registry.model.eppcommon.ProtocolDefinition;
 import google.registry.request.Action;
 import google.registry.request.Action.Method;
 import google.registry.request.Parameter;
 import google.registry.request.auth.Auth;
+import google.registry.request.auth.AuthResult;
 import jakarta.inject.Inject;
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -45,11 +47,21 @@ public class EppToolAction implements Runnable {
   @Inject @Parameter("superuser") boolean isSuperuser;
   @Inject @Parameter("dryRun") boolean isDryRun;
   @Inject @Parameter("xml") String xml;
+
+  @Inject AuthResult authResult;
   @Inject EppRequestHandler eppRequestHandler;
   @Inject EppToolAction() {}
 
   @Override
   public void run() {
+    String actorEmail =
+        authResult == null
+            ? null
+            : authResult
+                .user()
+                .map(User::getEmailAddress)
+                .or(authResult::serviceAccountEmail)
+                .orElse(null);
     eppRequestHandler.executeEpp(
         new StatelessRequestSessionMetadata(
             registrarId, ProtocolDefinition.getVisibleServiceExtensionUris()),
@@ -57,7 +69,8 @@ public class EppToolAction implements Runnable {
         EppRequestSource.TOOL,
         isDryRun,
         isSuperuser,
-        xml.getBytes(UTF_8));
+        xml.getBytes(UTF_8),
+        actorEmail);
   }
 
   /** Dagger module for the epp tool endpoint. */

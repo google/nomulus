@@ -28,6 +28,12 @@ public class LockDomainCommand extends LockOrUnlockDomainCommand {
 
   @Override
   protected void createAndApplyRequest(String domain) {
-    domainLockUtils.administrativelyApplyLock(canonicalizeHostname(domain), clientId, null, true);
+    domainLockUtils.administrativelyApplyLock(
+        canonicalizeHostname(domain),
+        clientId,
+        null,
+        true,
+        resolveActorEmail(),
+        resolveReason("Locked via lock_domain CLI"));
   }
 }

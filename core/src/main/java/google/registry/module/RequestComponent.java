@@ -124,6 +124,7 @@ import google.registry.ui.server.console.ConsoleHistoryDataAction;
 import google.registry.ui.server.console.ConsoleModule;
 import google.registry.ui.server.console.ConsoleOteAction;
 import google.registry.ui.server.console.ConsoleRegistryLockAction;
+import google.registry.ui.server.console.ConsoleRegistryLockStatusAction;
 import google.registry.ui.server.console.ConsoleRegistryLockVerifyAction;
 import google.registry.ui.server.console.ConsoleUpdateRegistrarAction;
 import google.registry.ui.server.console.ConsoleUserDataAction;
@@ -193,6 +194,8 @@ public interface RequestComponent {
   ConsoleOteAction consoleOteAction();
 
   ConsoleRegistryLockAction consoleRegistryLockAction();
+
+  ConsoleRegistryLockStatusAction consoleRegistryLockStatusAction();
 
   ConsoleRegistryLockVerifyAction consoleRegistryLockVerifyAction();
 

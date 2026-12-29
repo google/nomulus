@@ -16,23 +16,33 @@ package google.registry.tools;
 
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.model.eppcommon.StatusValue.SERVER_TRANSFER_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.createTld;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistNewRegistrar;
 import static google.registry.testing.DatabaseHelper.persistResource;
 import static google.registry.testing.SqlHelper.getMostRecentRegistryLockByRepoId;
 import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.common.collect.ImmutableList;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.registrar.Registrar.Type;
 import google.registry.testing.CloudTasksHelper;
 import google.registry.testing.DatabaseHelper;
 import google.registry.testing.DeterministicStringGenerator;
+import google.registry.util.GoogleCredentialsBundle;
 import google.registry.util.StringGenerator.Alphabets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -127,5 +137,47 @@ class LockDomainCommandTest extends CommandTestCase<LockDomainCommand> {
             IllegalArgumentException.class,
             () -> runCommandForced("--client=NewRegistrar", "dupe.tld", "dupe.tld"));
     assertThat(e).hasMessageThat().isEqualTo("Duplicate domain arguments found: 'dupe.tld'");
+  }
+
+  @Test
+  void testSuccess_writesAdminServerStatusWithServiceAccountAndReason() throws Exception {
+    Domain domain = persistActiveDomain("example.tld");
+    ServiceAccountCredentials saCredentials = mock(ServiceAccountCredentials.class);
+    when(saCredentials.getClientEmail()).thenReturn("lock-sa@example.iam.gserviceaccount.com");
+    GoogleCredentialsBundle bundle = mock(GoogleCredentialsBundle.class);
+    when(bundle.getGoogleCredentials()).thenReturn(saCredentials);
+    command.credentialsBundle = () -> bundle;
+
+    runCommandForced("--reason=Administrative lock", "example.tld");
+
+    assertThat(getMostRecentRegistryLockByRepoId(domain.getRepoId()).get().isSuperuser()).isTrue();
+    ImmutableList<DomainAdminServerStatus> adminRows =
+        tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()));
+    assertThat(adminRows.stream().map(DomainAdminServerStatus::getStatus))
+        .containsExactlyElementsIn(REGISTRY_LOCK_STATUSES);
+    assertThat(
+            adminRows.stream()
+                .allMatch(
+                    r ->
+                        r.getAppliedBy()
+                            .equals(Optional.of("lock-sa@example.iam.gserviceaccount.com"))))
+        .isTrue();
+    assertThat(
+            adminRows.stream()
+                .allMatch(r -> r.getReason().equals(Optional.of("Administrative lock"))))
+        .isTrue();
+  }
+
+  @Test
+  void testExtractEmailFromJwt() {
+    String header = Base64.getUrlEncoder().withoutPadding().encodeToString("{}".getBytes(UTF_8));
+    String payload =
+        Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString("{\"email\":\"operator@example.com\"}".getBytes(UTF_8));
+    assertThat(LockOrUnlockDomainCommand.extractEmailFromJwt(header + "." + payload + ".sig"))
+        .hasValue("operator@example.com");
+    assertThat(LockOrUnlockDomainCommand.extractEmailFromJwt("not-a-jwt")).isEmpty();
+    assertThat(LockOrUnlockDomainCommand.extractEmailFromJwt(null)).isEmpty();
   }
 }

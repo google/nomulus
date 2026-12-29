@@ -15,12 +15,15 @@
 package google.registry.tools;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static google.registry.model.domain.rgp.GracePeriodStatus.AUTO_RENEW;
 import static google.registry.model.eppcommon.StatusValue.PENDING_DELETE;
 import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static google.registry.util.PreconditionsUtils.checkArgumentNotNull;
 import static java.util.function.Predicate.isEqual;
+import static java.util.function.Predicate.not;
 
 import com.beust.jcommander.Parameter;
 import com.beust.jcommander.Parameters;
@@ -30,6 +33,7 @@ import com.google.common.collect.Sets;
 import com.google.common.flogger.FluentLogger;
 import google.registry.flows.ResourceFlowUtils;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainAuthInfo;
 import google.registry.model.domain.DomainCommand;
 import google.registry.model.domain.GracePeriodBase;
@@ -251,13 +255,35 @@ final class UpdateDomainCommand extends CreateOrUpdateDomainCommand {
 
       ImmutableSortedSet<StatusValue> statusesToRemove = ImmutableSortedSet.of();
       if (!statuses.isEmpty()) {
-        ImmutableSortedSet<StatusValue> current =
-            ImmutableSortedSet.copyOf(domain.getStatusValues());
+        ImmutableSortedSet<StatusValue> adminStatuses =
+            tm().transact(
+                    () ->
+                        DomainAdminServerStatusDao.loadStatusesByDomainRepoId(domain.getRepoId()));
+        ImmutableSet<StatusValue> current = domain.getStatusValues();
         ImmutableSet<StatusValue> target =
-            statuses.stream().map(StatusValue::fromXmlName).collect(ImmutableSet.toImmutableSet());
-        ImmutableSortedSet<StatusValue> toAdd =
-            ImmutableSortedSet.copyOf(Sets.difference(target, current));
-        statusesToRemove = ImmutableSortedSet.copyOf(Sets.difference(current, target));
+            statuses.stream().map(StatusValue::fromXmlName).collect(toImmutableSet());
+        ImmutableSortedSet<StatusValue> toAdd;
+        if (adminStatuses.isEmpty()) {
+          toAdd = ImmutableSortedSet.copyOf(Sets.difference(target, current));
+          statusesToRemove = ImmutableSortedSet.copyOf(Sets.difference(current, target));
+        } else {
+          ImmutableSet<StatusValue> currentNonServer =
+              current.stream().filter(not(StatusValue::isServerSettable)).collect(toImmutableSet());
+          ImmutableSet<StatusValue> targetNonServer =
+              target.stream().filter(not(StatusValue::isServerSettable)).collect(toImmutableSet());
+          ImmutableSet<StatusValue> targetServer =
+              target.stream().filter(StatusValue::isServerSettable).collect(toImmutableSet());
+          toAdd =
+              ImmutableSortedSet.copyOf(
+                  Sets.union(
+                      Sets.difference(targetNonServer, currentNonServer),
+                      Sets.difference(targetServer, Sets.union(adminStatuses, current))));
+          statusesToRemove =
+              ImmutableSortedSet.copyOf(
+                  Sets.union(
+                      Sets.difference(currentNonServer, targetNonServer),
+                      Sets.intersection(Sets.difference(adminStatuses, targetServer), current)));
+        }
         if (!toAdd.isEmpty()) {
           addBuilder.setStatusValues(toAdd);
           hasAdd = true;

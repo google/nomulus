@@ -71,6 +71,7 @@ import google.registry.model.billing.BillingCancellation;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.domain.fee.BaseFee.FeeType;
@@ -310,6 +311,7 @@ public final class DomainDeleteFlow implements MutatingFlow, SqlStatementLogging
       RegistryLockDao.clearPendingLockActionsForRepoId(existingDomain.getRepoId());
     } else {
       RegistryLockDao.closeOpenLocksForRepoId(existingDomain.getRepoId(), now);
+      DomainAdminServerStatusDao.deleteByDomainRepoId(existingDomain.getRepoId());
     }
     return responseBuilder
         .setResultFromCode(responseData.resultCode())

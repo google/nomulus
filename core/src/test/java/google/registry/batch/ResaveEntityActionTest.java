@@ -41,6 +41,8 @@ import com.google.cloud.tasks.v2.Task;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.rgp.GracePeriodStatus;
@@ -174,6 +176,10 @@ public class ResaveEntityActionTest {
                 .setVerificationCode("code1")
                 .setLockCompletionTime(DAY_0)
                 .build());
+    DomainAdminServerStatus adminStatus =
+        DomainAdminServerStatus.create(
+            domain.getRepoId(), StatusValue.SERVER_HOLD, "admin@example.com", DAY_0, "hold");
+    tm().transact(() -> DomainAdminServerStatusDao.save(adminStatus));
 
     clock.setTo(DAY_30);
     runAction(domain.createVKey().stringify(), DAY_0, ImmutableSortedSet.of(DAY_35));
@@ -182,6 +188,9 @@ public class ResaveEntityActionTest {
                 .get()
                 .getUnlockCompletionTime())
         .isEmpty();
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .containsExactly(adminStatus);
     assertResaveTaskEnqueued(domain, DAY_30, DAY_35);
 
     clock.setTo(DAY_35);
@@ -191,6 +200,9 @@ public class ResaveEntityActionTest {
                 .get()
                 .getUnlockCompletionTime())
         .hasValue(DAY_35);
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
   }
 
   @Test
