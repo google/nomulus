@@ -304,6 +304,20 @@
                     "type": "string",
                     "description": "Failover client certificate (if applicable)."
                 },
+                "allowedEppClientCertificateHostnames": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "List of allowed EPP client certificate SAN dNSName hostnames."
+                },
+                "revokedClientCertificateHashes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "List of revoked EPP client certificate SHA-256 hashes (unpadded Base64)."
+                },
                 "whoisServer": {
                     "type": "string",
                     "description": "WHOIS server (if applicable)."
