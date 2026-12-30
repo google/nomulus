@@ -40,8 +40,10 @@ JVM_OPTS=(
     -Djava.util.logging.config.file=/logging.properties
 )
 if [[ "${TCP_SERVER_ENABLED}" == "true" ]]; then
-  # Bound the JDK HttpServer serving the cluster-internal EPP /metrics endpoint (seconds).
+  # Exit immediately on OOM so a heap-exhausted pod is restarted instead of staying ready on its
+  # TCP health-check port, and bound the JDK HttpServer serving the internal /metrics endpoint.
   JVM_OPTS+=(
+      -XX:+ExitOnOutOfMemoryError
       -Dsun.net.httpserver.maxReqTime=5
       -Dsun.net.httpserver.maxRspTime=5
       -Djdk.httpserver.maxConnections=16

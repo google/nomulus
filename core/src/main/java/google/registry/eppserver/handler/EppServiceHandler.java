@@ -28,6 +28,7 @@ import static google.registry.util.X509Utils.getCertificateHash;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import com.google.common.flogger.FluentLogger;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.eppserver.EppProtocolModule.CommandQuota;
@@ -46,12 +47,16 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.ssl.NotSslRecordException;
+import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.Promise;
 import io.netty.util.concurrent.ScheduledFuture;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.X509Certificate;
@@ -104,6 +109,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
   private boolean ipAcquired = false;
   private boolean registrarAcquired = false;
+  private volatile boolean closing = false;
   private ScheduledFuture<?> preLoginTimeoutTask;
 
   @VisibleForTesting RequestHandler<?> requestHandler = RegistryServlet.component.requestHandler();
@@ -148,7 +154,7 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   }
 
   private void onSslHandshakeComplete(ChannelHandlerContext ctx, X509Certificate cert) {
-    if (!ctx.channel().isActive()) {
+    if (closing || !ctx.channel().isActive()) {
       return;
     }
 
@@ -210,6 +216,9 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
   @Override
   protected void channelRead0(ChannelHandlerContext ctx, ByteBuf frame) {
+    if (closing) {
+      return;
+    }
     handleEppFrame(ctx, frame);
   }
 
@@ -334,8 +343,61 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   }
 
   private void closeConnection(ChannelHandlerContext ctx) {
+    closing = true;
+    if (ctx.channel() != null && ctx.channel().config() != null) {
+      ctx.channel().config().setAutoRead(false);
+    }
     @SuppressWarnings("unused")
     Future<?> unusedFuture = ctx.close();
+  }
+
+  private static boolean isExpectedClientException(Throwable cause) {
+    Throwable unwrapped = cause;
+    boolean foundUnwrapped = false;
+    for (Throwable t : Throwables.getCausalChain(cause)) {
+      if (t instanceof Error) {
+        return false;
+      }
+      if (!foundUnwrapped && t.getClass() != DecoderException.class) {
+        unwrapped = t;
+        foundUnwrapped = true;
+      }
+    }
+    return unwrapped instanceof DecoderException
+        || unwrapped instanceof ReadTimeoutException
+        || unwrapped instanceof IOException;
+  }
+
+  private static boolean containsNotSslRecordException(Throwable cause) {
+    for (Throwable t : Throwables.getCausalChain(cause)) {
+      if (t instanceof NotSslRecordException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @Override
+  public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    if (closing) {
+      return;
+    }
+    try {
+      if (containsNotSslRecordException(cause)) {
+        logger.atWarning().log(
+            "Inbound NotSslRecordException caught for channel %s, closing connection",
+            ctx.channel());
+      } else if (isExpectedClientException(cause)) {
+        logger.atWarning().withCause(cause).log(
+            "Inbound exception caught for channel %s, closing connection", ctx.channel());
+      } else {
+        logger.atSevere().withCause(cause).log(
+            "Unexpected inbound exception caught for channel %s, closing connection",
+            ctx.channel());
+      }
+    } finally {
+      closeConnection(ctx);
+    }
   }
 
   @Override
