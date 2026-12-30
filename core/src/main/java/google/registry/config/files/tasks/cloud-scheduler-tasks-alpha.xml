@@ -149,6 +149,7 @@
       reserved) to the BSA.
     </description>
     <service>bsa</service>
+    <timeout>10m</timeout>
     <schedule>23 8,20 * * *</schedule>
   </task>
 </entries>
