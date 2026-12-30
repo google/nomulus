@@ -168,7 +168,6 @@ dependencies {
   implementation deps['org.antlr:antlr4']
   implementation deps['org.antlr:antlr4-runtime']
   implementation deps['org.apache.avro:avro']
-  testImplementation deps['org.apache.beam:beam-runners-core-construction-java']
   testImplementation deps['org.apache.beam:beam-runners-direct-java']
   implementation deps['org.apache.beam:beam-runners-google-cloud-dataflow-java']
   implementation deps['org.apache.beam:beam-sdks-java-core']
