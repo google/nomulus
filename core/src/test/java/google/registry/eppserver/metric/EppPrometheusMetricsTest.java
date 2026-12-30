@@ -281,6 +281,14 @@ class EppPrometheusMetricsTest {
     assertThat(rendered).doesNotContain("http_request_duration_seconds_bucket{");
     assertThat(rendered).doesNotContain("http_request_duration_seconds_sum{");
     assertThat(rendered).doesNotContain("http_request_duration_seconds_count{");
+    assertThat(rendered)
+        .contains("# TYPE epp_server_business_group_queue_wait_seconds histogram\n");
+    assertThat(rendered)
+        .contains("epp_server_business_group_queue_wait_seconds_bucket{le=\"0.001\"} 0\n");
+    assertThat(rendered)
+        .contains("epp_server_business_group_queue_wait_seconds_bucket{le=\"+Inf\"} 0\n");
+    assertThat(rendered).contains("epp_server_business_group_queue_wait_seconds_sum 0.000000\n");
+    assertThat(rendered).contains("epp_server_business_group_queue_wait_seconds_count 0\n");
   }
 
   @Test
@@ -296,7 +304,9 @@ class EppPrometheusMetricsTest {
     assertThat(rendered).contains("http_requests_total{method=\"info\",code=\"400\"} 1\n");
     assertThat(rendered).contains("http_requests_total{method=\"check\",code=\"500\"} 0\n");
     String histogramSection =
-        rendered.substring(rendered.indexOf("# HELP http_request_duration_seconds"));
+        rendered.substring(
+            rendered.indexOf("# HELP http_request_duration_seconds"),
+            rendered.indexOf("# HELP epp_server_business_group_queue_wait_seconds"));
     assertThat(histogramSection)
         .isEqualTo(
             """
@@ -344,5 +354,41 @@ class EppPrometheusMetricsTest {
             "http_request_duration_seconds_bucket{method=\"hello\",code=\"200\",le=\"0.005\"} 1\n");
     assertThat(rendered)
         .contains("http_request_duration_seconds_sum{method=\"hello\",code=\"200\"} 0.000000\n");
+  }
+
+  @Test
+  void testRecordBusinessGroupQueueWait_rendersCumulativeBucketsAndClampsNegative() {
+    EppPrometheusMetrics metrics = new EppPrometheusMetrics();
+    metrics.recordBusinessGroupQueueWait(Duration.ofNanos(500_000));
+    metrics.recordBusinessGroupQueueWait(Duration.ofMillis(5));
+    metrics.recordBusinessGroupQueueWait(Duration.ofMillis(100));
+    metrics.recordBusinessGroupQueueWait(Duration.ofSeconds(15));
+    metrics.recordBusinessGroupQueueWait(Duration.ofMillis(-20));
+
+    String rendered = metrics.renderMetrics();
+    String queueWaitSection =
+        rendered.substring(rendered.indexOf("# HELP epp_server_business_group_queue_wait_seconds"));
+    assertThat(queueWaitSection)
+        .isEqualTo(
+            "# HELP epp_server_business_group_queue_wait_seconds"
+                + " EPP businessGroup queue wait in seconds.\n"
+                + """
+                # TYPE epp_server_business_group_queue_wait_seconds histogram
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.001"} 2
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.005"} 3
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.01"} 3
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.025"} 3
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.05"} 3
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.1"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.25"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="0.5"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="1.0"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="2.5"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="5.0"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="10.0"} 4
+                epp_server_business_group_queue_wait_seconds_bucket{le="+Inf"} 5
+                epp_server_business_group_queue_wait_seconds_sum 15.105500
+                epp_server_business_group_queue_wait_seconds_count 5
+                """);
   }
 }
