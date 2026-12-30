@@ -575,6 +575,35 @@ public class RelockDomainActionTest {
             + " NewRegistrar since the unlock.");
   }
 
+  @Test
+  void testFailure_nonSuperuserRelock_disabledAutorenew_nonRetryable() throws Exception {
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setAutorenewEndTime(Optional.of(Instant.parse("2020-05-18T12:34:56Z")))
+            .build());
+
+    assertNonRetryableFailure(
+        "Domain example.tld cannot be re-locked while autorenew is disabled.");
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+  }
+
+  @Test
+  void testSuccess_superuserRelock_disabledAutorenew_allowed() throws Exception {
+    RegistryLock adminUnlock = createAdminUnlock();
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setAutorenewEndTime(Optional.of(Instant.parse("2020-05-18T12:34:56Z")))
+            .build());
+
+    runRelock(adminUnlock);
+
+    assertThat(response.getStatus()).isEqualTo(SC_OK);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+  }
+
   private RegistryLock createCliAdminUnlockWithNullEmail() {
     domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "adminreg", null, true);
     RegistryLock unlockRequest =

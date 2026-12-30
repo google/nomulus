@@ -1354,6 +1354,92 @@ public final class DomainLockUtilsTest {
     assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
   }
 
+  @Test
+  void testFailure_lockAndVerifyLock_rejectsDisabledAutorenew() {
+    Instant autorenewEndTime = Instant.parse("2025-05-18T12:34:56Z");
+    RegistryLock pendingLock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setAutorenewEndTime(Optional.of(autorenewEndTime))
+            .build());
+
+    String expected = "Domain example.tld cannot be locked while autorenew is disabled";
+    assertVerifyFails(pendingLock.getVerificationCode(), NON_ADMIN_USER, expected);
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+
+    clock.advanceBy(Duration.ofHours(2));
+    assertCreateLockFails("TheRegistrar", expected);
+  }
+
+  @Test
+  void testFailure_lock_rejectsDisabledAutorenewWhenRegistryLocked() {
+    Instant autorenewEndTime = Instant.parse("2025-05-18T12:34:56Z");
+    RegistryLock pendingLock =
+        domainLockUtils.saveNewRegistryLockRequest(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .addStatusValues(REGISTRY_LOCK_STATUSES)
+            .setAutorenewEndTime(Optional.of(autorenewEndTime))
+            .build());
+
+    String expected = "Domain example.tld cannot be locked while autorenew is disabled";
+    assertVerifyFails(pendingLock.getVerificationCode(), NON_ADMIN_USER, expected);
+
+    clock.advanceBy(Duration.ofHours(2));
+    assertCreateLockFails("TheRegistrar", expected);
+  }
+
+  @Test
+  void testFailure_unlockAndVerifyUnlock_rejectsDisabledAutorenew() {
+    Instant autorenewEndTime = Instant.parse("2025-05-18T12:34:56Z");
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "TheRegistrar", POC_ID, false);
+    RegistryLock pendingUnlock =
+        domainLockUtils.saveNewRegistryUnlockRequest(
+            DOMAIN_NAME, "TheRegistrar", false, Optional.empty());
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setAutorenewEndTime(Optional.of(autorenewEndTime))
+            .build());
+
+    String expected = "Domain example.tld cannot be unlocked while autorenew is disabled";
+    assertVerifyFails(pendingUnlock.getVerificationCode(), NON_ADMIN_USER, expected);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+
+    clock.advanceBy(Duration.ofHours(2));
+    assertCreateUnlockFails("TheRegistrar", false, expected);
+    assertCreateUnlockFails("TheRegistrar", true, expected);
+    assertThat(
+            assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    domainLockUtils.administrativelyApplyUnlock(
+                        DOMAIN_NAME, "TheRegistrar", true, Optional.empty())))
+        .hasMessageThat()
+        .isEqualTo(expected);
+  }
+
+  @Test
+  void testSuccess_adminLockAndRegistryAdminUnlock_allowDisabledAutorenew() {
+    Instant autorenewEndTime = Instant.parse("2025-05-18T12:34:56Z");
+    persistResource(
+        loadByEntity(domain)
+            .asBuilder()
+            .setAutorenewEndTime(Optional.of(autorenewEndTime))
+            .build());
+
+    domainLockUtils.administrativelyApplyLock(DOMAIN_NAME, "adminreg", null, true);
+    assertThat(loadByEntity(domain).getStatusValues())
+        .containsAtLeastElementsIn(REGISTRY_LOCK_STATUSES);
+
+    domainLockUtils.administrativelyApplyUnlock(DOMAIN_NAME, "adminreg", true, Optional.empty());
+    assertThat(loadByEntity(domain).getStatusValues()).containsNoneIn(REGISTRY_LOCK_STATUSES);
+  }
+
   private void setRegistrarFlags(Registrar.State state, boolean registryLockAllowed) {
     persistResource(
         loadRegistrar("TheRegistrar")

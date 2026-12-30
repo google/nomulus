@@ -498,11 +498,18 @@ public final class DomainLockUtils {
         !statuses.contains(StatusValue.PENDING_TRANSFER),
         "Domain %s cannot be locked while in pending transfer",
         domain.getDomainName());
-    if (statuses.containsAll(REGISTRY_LOCK_STATUSES)
-        && Sets.intersection(statuses, UNLOCK_DISALLOWED_SERVER_STATUSES).isEmpty()) {
-      throw new IllegalArgumentException(
-          String.format("Domain %s is already locked", domain.getDomainName()));
-    }
+    checkArgument(
+        Sets.intersection(statuses, UNLOCK_DISALLOWED_SERVER_STATUSES).isEmpty(),
+        "Domain %s cannot be locked while server statuses are present",
+        domain.getDomainName());
+    checkArgument(
+        domain.getAutorenewEndTime().isEmpty(),
+        "Domain %s cannot be locked while autorenew is disabled",
+        domain.getDomainName());
+    checkArgument(
+        !statuses.containsAll(REGISTRY_LOCK_STATUSES),
+        "Domain %s is already locked",
+        domain.getDomainName());
     checkArgument(
         statuses.stream().noneMatch(StatusValue::isServerSettable),
         "Domain %s cannot be locked while server statuses are present",
@@ -529,14 +536,15 @@ public final class DomainLockUtils {
           statuses.containsAll(REGISTRY_LOCK_STATUSES),
           "Domain %s is not fully registry-locked",
           domain.getDomainName());
+    }
+    if (!isAdmin || !allowDisallowedServerStatuses) {
       checkArgument(
           Sets.intersection(statuses, UNLOCK_DISALLOWED_SERVER_STATUSES).isEmpty(),
           "Domain %s cannot be unlocked while server statuses are present",
           domain.getDomainName());
-    } else if (!allowDisallowedServerStatuses) {
       checkArgument(
-          Sets.intersection(statuses, UNLOCK_DISALLOWED_SERVER_STATUSES).isEmpty(),
-          "Domain %s cannot be unlocked while server statuses are present",
+          domain.getAutorenewEndTime().isEmpty(),
+          "Domain %s cannot be unlocked while autorenew is disabled",
           domain.getDomainName());
     }
   }

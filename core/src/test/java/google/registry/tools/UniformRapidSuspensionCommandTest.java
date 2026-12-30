@@ -19,12 +19,15 @@ import static google.registry.testing.DatabaseHelper.loadRegistrar;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistActiveHost;
 import static google.registry.testing.DatabaseHelper.persistResource;
+import static google.registry.testing.SqlHelper.saveRegistryLock;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.beust.jcommander.ParameterException;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.RegistryLock;
 import google.registry.model.domain.secdns.DomainDsData;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.host.Host;
@@ -34,6 +37,8 @@ import jakarta.xml.bind.annotation.adapters.HexBinaryAdapter;
 import java.time.Instant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Unit tests for {@link UniformRapidSuspensionCommand}. */
 class UniformRapidSuspensionCommandTest
@@ -482,5 +487,141 @@ class UniformRapidSuspensionCommandTest
                 runCommandForced(
                     "--domain_name=evil.tld", "--dsdata=1,2,3", "--renew_one_year=false"));
     assertThat(thrown).hasMessageThat().contains("dsRecord 1 should have 4 parts, but has 1");
+  }
+
+  @Test
+  void testFailure_activeRegistrarRegistryLock_rejected() throws Exception {
+    Domain lockedDomain =
+        persistResource(defaultDomain.asBuilder().addStatusValues(REGISTRY_LOCK_STATUSES).build());
+    saveRegistryLock(
+        new RegistryLock.Builder()
+            .setRepoId(lockedDomain.getRepoId())
+            .setDomainName("evil.tld")
+            .setRegistrarId("TheRegistrar")
+            .setRegistryLockEmail("user@example.com")
+            .setVerificationCode("111111111ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(false)
+            .setLockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .build());
+
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommandForced(
+                    "--domain_name=evil.tld",
+                    "--hosts=urs1.example.com,urs2.example.com",
+                    "--renew_one_year=false"));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo(
+            "Domain evil.tld has an active registrar registry lock; run lock_domain first to"
+                + " apply an admin lock before running uniform_rapid_suspension");
+    eppVerifier.verifyNoMoreSent();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"TheRegistrar", "CharlestonRoad"})
+  void testSuccess_activeSuperuserRegistryLock_allowed(String lockRegistrarId) throws Exception {
+    Domain lockedDomain =
+        persistResource(defaultDomain.asBuilder().addStatusValues(REGISTRY_LOCK_STATUSES).build());
+    saveRegistryLock(
+        new RegistryLock.Builder()
+            .setRepoId(lockedDomain.getRepoId())
+            .setDomainName("evil.tld")
+            .setRegistrarId(lockRegistrarId)
+            .setVerificationCode("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(true)
+            .setLockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .build());
+
+    runCommandForced(
+        "--domain_name=evil.tld",
+        "--hosts=urs1.example.com,urs2.example.com",
+        "--renew_one_year=false");
+    eppVerifier
+        .expectRegistrarId("CharlestonRoad")
+        .expectSuperuser()
+        .verifySentAny()
+        .verifyNoMoreSent();
+  }
+
+  @Test
+  void testSuccess_unlockedRegistrarRegistryLock_allowed() throws Exception {
+    Domain domain = persistResource(defaultDomain);
+    saveRegistryLock(
+        new RegistryLock.Builder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName("evil.tld")
+            .setRegistrarId("TheRegistrar")
+            .setRegistryLockEmail("user@example.com")
+            .setVerificationCode("333333333ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(false)
+            .setLockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .setUnlockRequestTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .setUnlockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .build());
+
+    runCommandForced(
+        "--domain_name=evil.tld",
+        "--hosts=urs1.example.com,urs2.example.com",
+        "--renew_one_year=false");
+    eppVerifier
+        .expectRegistrarId("CharlestonRoad")
+        .expectSuperuser()
+        .verifySentAny()
+        .verifyNoMoreSent();
+  }
+
+  @Test
+  void testSuccess_stalePriorRegistrarRegistryLock_allowed() throws Exception {
+    Domain domain = persistResource(defaultDomain);
+    saveRegistryLock(
+        new RegistryLock.Builder()
+            .setRepoId(domain.getRepoId())
+            .setDomainName("evil.tld")
+            .setRegistrarId("OtherRegistrar")
+            .setRegistryLockEmail("other@example.com")
+            .setVerificationCode("444444444ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(false)
+            .setLockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .build());
+
+    runCommandForced(
+        "--domain_name=evil.tld",
+        "--hosts=urs1.example.com,urs2.example.com",
+        "--renew_one_year=false");
+    eppVerifier
+        .expectRegistrarId("CharlestonRoad")
+        .expectSuperuser()
+        .verifySentAny()
+        .verifyNoMoreSent();
+  }
+
+  @Test
+  void testSuccess_undoWithActiveRegistrarRegistryLock_allowed() throws Exception {
+    Domain lockedDomain =
+        persistResource(defaultDomain.asBuilder().addStatusValues(REGISTRY_LOCK_STATUSES).build());
+    saveRegistryLock(
+        new RegistryLock.Builder()
+            .setRepoId(lockedDomain.getRepoId())
+            .setDomainName("evil.tld")
+            .setRegistrarId("TheRegistrar")
+            .setRegistryLockEmail("user@example.com")
+            .setVerificationCode("555555555ABCDEFGHJKLMNPQRSTUVWXY")
+            .isSuperuser(false)
+            .setLockCompletionTime(Instant.parse("2025-05-18T12:34:56Z"))
+            .build());
+
+    runCommandForced(
+        "--domain_name=evil.tld",
+        "--undo",
+        "--hosts=ns1.example.com,ns2.example.com",
+        "--renew_one_year=false");
+    eppVerifier
+        .expectRegistrarId("CharlestonRoad")
+        .expectSuperuser()
+        .verifySentAny()
+        .verifyNoMoreSent();
   }
 }

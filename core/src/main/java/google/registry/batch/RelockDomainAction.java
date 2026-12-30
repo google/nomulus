@@ -243,6 +243,10 @@ public class RelockDomainAction implements Runnable {
           statusValues.stream().noneMatch(StatusValue::isServerSettable),
           "Domain %s cannot be re-locked while server statuses are present.",
           domainName);
+      checkArgument(
+          domain.getAutorenewEndTime().isEmpty(),
+          "Domain %s cannot be re-locked while autorenew is disabled.",
+          domainName);
       Registrar registrar =
           registrarOptional.orElseThrow(
               () ->
