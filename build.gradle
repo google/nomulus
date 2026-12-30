@@ -178,6 +178,7 @@ allprojects {
       project.dependencies.constraints.add(conf.name, 'com.fasterxml.jackson:jackson-bom:[2.18.11,)')
       project.dependencies.constraints.add(conf.name, 'io.grpc:grpc-netty-shaded:[1.75.0,)')
       project.dependencies.constraints.add(conf.name, 'com.google.guava:guava:[33.7.2-jre,)')
+      project.dependencies.constraints.add(conf.name, 'org.xerial.snappy:snappy-java:[1.1.10.9,)')
     }
   }
 

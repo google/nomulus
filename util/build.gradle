@@ -42,7 +42,6 @@ dependencies {
   implementation deps['org.checkerframework:checker-compat-qual']
   implementation deps['org.yaml:snakeyaml']
   implementation project(':common')
-  runtimeOnly deps['com.google.auto.value:auto-value']
   testImplementation deps['com.google.guava:guava-testlib']
   testImplementation deps['com.google.truth:truth']
   testImplementation deps['org.junit.jupiter:junit-jupiter-api']

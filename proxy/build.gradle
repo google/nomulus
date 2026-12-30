@@ -67,7 +67,6 @@ dependencies {
   implementation project(':util')
 
   runtimeOnly deps['com.google.flogger:flogger-system-backend']
-  runtimeOnly deps['com.google.auto.value:auto-value']
   runtimeOnly deps['io.netty:netty-tcnative-boringssl-static']
 
   testImplementation deps['com.google.monitoring-client:contrib']
@@ -84,8 +83,6 @@ dependencies {
   testImplementation project(':testing')
   testImplementation project(path: ':networking', configuration: 'testRuntimeElements')
 
-  // Include auto-value in compile until nebula-lint understands
-  // annotationProcessor
   annotationProcessor deps['com.google.auto.value:auto-value']
   testAnnotationProcessor deps['com.google.auto.value:auto-value']
   annotationProcessor deps['com.google.dagger:dagger-compiler']

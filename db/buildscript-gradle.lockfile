@@ -3,7 +3,7 @@
 # This file is expected to be part of source control.
 gradle.plugin.org.flywaydb:gradle-plugin-publishing:12.2.0=classpath
 org.flywaydb.flyway:org.flywaydb.flyway.gradle.plugin:12.2.0=classpath
-org.flywaydb:flyway-core:13.13.0=classpath
-org.flywaydb:flyway-database-cockroachdb:13.13.0=classpath
-org.flywaydb:flyway-database-postgresql:13.13.0=classpath
+org.flywaydb:flyway-core:13.15.0=classpath
+org.flywaydb:flyway-database-cockroachdb:13.15.0=classpath
+org.flywaydb:flyway-database-postgresql:13.15.0=classpath
 empty=
