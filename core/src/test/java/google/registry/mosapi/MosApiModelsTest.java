@@ -25,7 +25,7 @@ import google.registry.mosapi.MosApiModels.IncidentSummary;
 import google.registry.mosapi.MosApiModels.ServiceStateSummary;
 import google.registry.mosapi.MosApiModels.ServiceStatus;
 import google.registry.mosapi.MosApiModels.TldServiceState;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 
 /** Tests for {@link MosApiModels}. */
 public final class MosApiModelsTest {

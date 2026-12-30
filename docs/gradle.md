@@ -40,11 +40,10 @@ to the target GCP project.
 
 ### Notable Issues
 
-Test suites (RdeTestSuite and TmchTestSuite) are ignored to avoid duplicate
-execution of tests. Neither suite performs any shared test setup routine, so it
-is easier to exclude the suite classes than individual test classes. This is the
-reason why all test tasks in the :core project contain the exclude pattern
-'"**/*TestCase.*", "**/*TestSuite.*"'
+Test suites (such as `SqlIntegrationTestSuite`, which runs via its dedicated
+`sqlIntegrationTest` task) are ignored by default to avoid duplicate execution
+of tests. This is the reason why the general test tasks in the :core project
+contain the exclude pattern '"**/*TestCase.*", "**/*TestSuite.*"'
 
 Some Nomulus tests are not hermetic: they modify global state, but do not clean
 up on completion. This becomes a problem with Gradle. In the beginning we forced
