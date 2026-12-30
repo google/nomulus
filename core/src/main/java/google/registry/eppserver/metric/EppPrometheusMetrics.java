@@ -43,7 +43,9 @@ import javax.xml.transform.stream.StreamSource;
  *
  * <p>Emits {@code http_requests_total} and {@code http_request_duration_seconds} in Prometheus text
  * exposition format (version 0.0.4) so GKE Managed Service for Prometheus populates workload
- * Application Observability dashboards with per-EPP-command request rate, error rate, and latency.
+ * Application Observability dashboards with per-EPP-command request rate, error rate, and latency,
+ * along with {@code epp_server_business_group_queue_wait_seconds} to expose executor queue
+ * saturation during bursts.
  */
 @Singleton
 public class EppPrometheusMetrics {
@@ -58,6 +60,18 @@ public class EppPrometheusMetrics {
   private static final ImmutableList<String> BUCKET_LABELS =
       ImmutableList.of(
           "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "5.0", "10.0");
+
+  /**
+   * Histogram buckets in seconds for {@code businessGroup} queue wait time, covering sub-ms idle
+   * handoffs through multi-second burst queueing.
+   */
+  private static final ImmutableList<Double> QUEUE_WAIT_BUCKET_BOUNDS_SECONDS =
+      ImmutableList.of(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0);
+
+  private static final ImmutableList<String> QUEUE_WAIT_BUCKET_LABELS =
+      ImmutableList.of(
+          "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "5.0",
+          "10.0");
 
   private static final double NANOS_PER_SECOND = 1_000_000_000.0;
 
@@ -97,13 +111,15 @@ public class EppPrometheusMetrics {
           "<(?:[a-zA-Z0-9_-]+:)?result\\b[^<>]*\\bcode\\s*=\\s*[\"'](\\d{4})[\"']",
           Pattern.CASE_INSENSITIVE);
 
-  private final ConcurrentHashMap<SeriesKey, SeriesCounters> series = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<SeriesKey, HistogramCounters> series = new ConcurrentHashMap<>();
+  private final HistogramCounters businessGroupQueueWait =
+      new HistogramCounters(QUEUE_WAIT_BUCKET_BOUNDS_SECONDS);
 
   @Inject
   public EppPrometheusMetrics() {
     for (String method : KNOWN_METHODS) {
       for (String code : PRE_INITIALIZED_CODES) {
-        series.put(new SeriesKey(method, code), new SeriesCounters());
+        series.put(new SeriesKey(method, code), new HistogramCounters(BUCKET_BOUNDS_SECONDS));
       }
     }
   }
@@ -113,11 +129,21 @@ public class EppPrometheusMetrics {
     checkNotNull(method);
     checkNotNull(code);
     checkNotNull(duration);
-    double durationSeconds =
-        Math.max(0.0, duration.getSeconds() + duration.getNano() / NANOS_PER_SECOND);
-    SeriesCounters counters =
-        series.computeIfAbsent(new SeriesKey(method, code), _ -> new SeriesCounters());
+    double durationSeconds = toNonNegativeSeconds(duration);
+    HistogramCounters counters =
+        series.computeIfAbsent(
+            new SeriesKey(method, code), _ -> new HistogramCounters(BUCKET_BOUNDS_SECONDS));
     counters.record(durationSeconds);
+  }
+
+  /** Records how long an inbound EPP frame waited in the {@code businessGroup} queue. */
+  public void recordBusinessGroupQueueWait(Duration queueWait) {
+    checkNotNull(queueWait);
+    businessGroupQueueWait.record(toNonNegativeSeconds(queueWait));
+  }
+
+  private static double toNonNegativeSeconds(Duration duration) {
+    return Math.max(0.0, duration.getSeconds() + duration.getNano() / NANOS_PER_SECOND);
   }
 
   /**
@@ -231,8 +257,9 @@ public class EppPrometheusMetrics {
   /**
    * Renders all recorded metrics in Prometheus text exposition format (version 0.0.4).
    *
-   * <p>Pre-initialized {@code http_requests_total} counters are always emitted, while {@code
-   * http_request_duration_seconds} histograms are omitted when a series has zero observations.
+   * <p>Pre-initialized {@code http_requests_total} counters and the single-series {@code
+   * epp_server_business_group_queue_wait_seconds} histogram are always emitted, while {@code
+   * http_request_duration_seconds} series are omitted until observed.
    */
   public String renderMetrics() {
     // Snapshot each series atomically so counter totals and histogram buckets/+Inf/sum/count match.
@@ -241,8 +268,8 @@ public class EppPrometheusMetrics {
             .sorted()
             .map(
                 key -> {
-                  SeriesCounters counters = series.get(key);
-                  return counters != null ? counters.snapshot(key) : null;
+                  HistogramCounters counters = series.get(key);
+                  return counters != null ? new SeriesSnapshot(key, counters.snapshot()) : null;
                 })
             .filter(Objects::nonNull)
             .collect(toImmutableList());
@@ -257,14 +284,15 @@ public class EppPrometheusMetrics {
           .append("\",code=\"")
           .append(snapshot.key.code())
           .append("\"} ")
-          .append(snapshot.totalCount)
+          .append(snapshot.histogram.totalCount)
           .append('\n');
     }
 
     sb.append("# HELP http_request_duration_seconds EPP request processing duration in seconds.\n");
     sb.append("# TYPE http_request_duration_seconds histogram\n");
     for (SeriesSnapshot snapshot : snapshots) {
-      if (snapshot.totalCount == 0) {
+      HistogramSnapshot histogram = snapshot.histogram;
+      if (histogram.totalCount == 0) {
         continue;
       }
       String labelPrefix =
@@ -275,25 +303,47 @@ public class EppPrometheusMetrics {
             .append(",le=\"")
             .append(BUCKET_LABELS.get(i))
             .append("\"} ")
-            .append(snapshot.cumulativeBuckets[i])
+            .append(histogram.cumulativeBuckets[i])
             .append('\n');
       }
       sb.append("http_request_duration_seconds_bucket{")
           .append(labelPrefix)
           .append(",le=\"+Inf\"} ")
-          .append(snapshot.totalCount)
+          .append(histogram.totalCount)
           .append('\n');
       sb.append("http_request_duration_seconds_sum{")
           .append(labelPrefix)
           .append("} ")
-          .append(String.format(Locale.ROOT, "%.6f", snapshot.sumSeconds))
+          .append(String.format(Locale.ROOT, "%.6f", histogram.sumSeconds))
           .append('\n');
       sb.append("http_request_duration_seconds_count{")
           .append(labelPrefix)
           .append("} ")
-          .append(snapshot.totalCount)
+          .append(histogram.totalCount)
           .append('\n');
     }
+
+    sb.append(
+        "# HELP epp_server_business_group_queue_wait_seconds"
+            + " EPP businessGroup queue wait in seconds.\n");
+    sb.append("# TYPE epp_server_business_group_queue_wait_seconds histogram\n");
+    HistogramSnapshot queueWaitSnapshot = businessGroupQueueWait.snapshot();
+    for (int i = 0; i < QUEUE_WAIT_BUCKET_LABELS.size(); i++) {
+      sb.append("epp_server_business_group_queue_wait_seconds_bucket{le=\"")
+          .append(QUEUE_WAIT_BUCKET_LABELS.get(i))
+          .append("\"} ")
+          .append(queueWaitSnapshot.cumulativeBuckets[i])
+          .append('\n');
+    }
+    sb.append("epp_server_business_group_queue_wait_seconds_bucket{le=\"+Inf\"} ")
+        .append(queueWaitSnapshot.totalCount)
+        .append('\n');
+    sb.append("epp_server_business_group_queue_wait_seconds_sum ")
+        .append(String.format(Locale.ROOT, "%.6f", queueWaitSnapshot.sumSeconds))
+        .append('\n');
+    sb.append("epp_server_business_group_queue_wait_seconds_count ")
+        .append(queueWaitSnapshot.totalCount)
+        .append('\n');
     return sb.toString();
   }
 
@@ -313,30 +363,36 @@ public class EppPrometheusMetrics {
     }
   }
 
-  private static final class SeriesSnapshot {
-    final SeriesKey key;
+  private record SeriesSnapshot(SeriesKey key, HistogramSnapshot histogram) {}
+
+  private static final class HistogramSnapshot {
     final long[] cumulativeBuckets;
     final long totalCount;
     final double sumSeconds;
 
-    SeriesSnapshot(SeriesKey key, long[] cumulativeBuckets, long totalCount, double sumSeconds) {
-      this.key = key;
+    HistogramSnapshot(long[] cumulativeBuckets, long totalCount, double sumSeconds) {
       this.cumulativeBuckets = cumulativeBuckets;
       this.totalCount = totalCount;
       this.sumSeconds = sumSeconds;
     }
   }
 
-  private static final class SeriesCounters {
+  private static final class HistogramCounters {
+    private final ImmutableList<Double> bucketBounds;
     // Non-cumulative per-bucket counts (+1 trailing slot for values above the highest bound).
-    // Synchronizing per series keeps (buckets, count, sum) consistent across concurrent scrapes.
-    private final long[] bucketCounts = new long[BUCKET_BOUNDS_SECONDS.size() + 1];
+    // Synchronizing per histogram keeps (buckets, count, sum) consistent across concurrent scrapes.
+    private final long[] bucketCounts;
     private double sumSeconds = 0.0;
 
+    HistogramCounters(ImmutableList<Double> bucketBounds) {
+      this.bucketBounds = bucketBounds;
+      this.bucketCounts = new long[bucketBounds.size() + 1];
+    }
+
     synchronized void record(double durationSeconds) {
-      int bucketIndex = BUCKET_BOUNDS_SECONDS.size();
-      for (int i = 0; i < BUCKET_BOUNDS_SECONDS.size(); i++) {
-        if (durationSeconds <= BUCKET_BOUNDS_SECONDS.get(i)) {
+      int bucketIndex = bucketBounds.size();
+      for (int i = 0; i < bucketBounds.size(); i++) {
+        if (durationSeconds <= bucketBounds.get(i)) {
           bucketIndex = i;
           break;
         }
@@ -345,15 +401,15 @@ public class EppPrometheusMetrics {
       sumSeconds += durationSeconds;
     }
 
-    synchronized SeriesSnapshot snapshot(SeriesKey key) {
-      long[] cumulative = new long[BUCKET_BOUNDS_SECONDS.size()];
+    synchronized HistogramSnapshot snapshot() {
+      long[] cumulative = new long[bucketBounds.size()];
       long runningTotal = 0;
-      for (int i = 0; i < BUCKET_BOUNDS_SECONDS.size(); i++) {
+      for (int i = 0; i < bucketBounds.size(); i++) {
         runningTotal += bucketCounts[i];
         cumulative[i] = runningTotal;
       }
-      long totalCount = runningTotal + bucketCounts[BUCKET_BOUNDS_SECONDS.size()];
-      return new SeriesSnapshot(key, cumulative, totalCount, sumSeconds);
+      long totalCount = runningTotal + bucketCounts[bucketBounds.size()];
+      return new HistogramSnapshot(cumulative, totalCount, sumSeconds);
     }
   }
 }
