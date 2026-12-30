@@ -28,6 +28,7 @@ import static google.registry.util.X509Utils.getCertificateHash;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import com.google.common.flogger.FluentLogger;
 import google.registry.config.RegistryConfig.Config;
 import google.registry.eppserver.EppProtocolModule.CommandQuota;
@@ -46,12 +47,15 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.Promise;
 import io.netty.util.concurrent.ScheduledFuture;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.X509Certificate;
@@ -63,6 +67,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.ssl.SSLException;
 
 /**
  * Unified processor for EPP protocol traffic.
@@ -336,6 +341,26 @@ public class EppServiceHandler extends SimpleChannelInboundHandler<ByteBuf> {
   private void closeConnection(ChannelHandlerContext ctx) {
     @SuppressWarnings("unused")
     Future<?> unusedFuture = ctx.close();
+  }
+
+  private static boolean isExpectedClientException(Throwable cause) {
+    Throwable rootCause = Throwables.getRootCause(cause);
+    return rootCause instanceof DecoderException
+        || rootCause instanceof ReadTimeoutException
+        || rootCause instanceof SSLException
+        || rootCause instanceof IOException;
+  }
+
+  @Override
+  public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    if (isExpectedClientException(cause)) {
+      logger.atWarning().withCause(cause).log(
+          "Inbound exception caught for channel %s, closing connection", ctx.channel());
+    } else {
+      logger.atSevere().withCause(cause).log(
+          "Unexpected inbound exception caught for channel %s, closing connection", ctx.channel());
+    }
+    closeConnection(ctx);
   }
 
   @Override

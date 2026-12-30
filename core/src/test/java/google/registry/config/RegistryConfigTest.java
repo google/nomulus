@@ -17,6 +17,7 @@ package google.registry.config;
 import static com.google.common.truth.Truth.assertThat;
 import static google.registry.config.RegistryConfig.CONFIG_SETTINGS;
 import static google.registry.config.RegistryConfig.ConfigModule.provideDomainWatcherTlds;
+import static google.registry.config.RegistryConfig.ConfigModule.provideEppServerMaxMessageLengthBytes;
 import static google.registry.config.RegistryConfig.ConfigModule.provideEppServerMetricsPort;
 import static google.registry.config.RegistryConfig.ConfigModule.provideRdeReportUrlPrefix;
 import static google.registry.config.RegistryConfig.ConfigModule.provideReservedTermsExportDisclaimer;
@@ -64,5 +65,10 @@ class RegistryConfigTest {
   @Test
   void test_eppServerMetricsPort_defaultPort() {
     assertThat(provideEppServerMetricsPort(CONFIG_SETTINGS.get())).isEqualTo(9090);
+  }
+
+  @Test
+  void test_eppServerMaxMessageLengthBytes_isTenMiB() {
+    assertThat(provideEppServerMaxMessageLengthBytes(CONFIG_SETTINGS.get())).isEqualTo(10_485_760);
   }
 }

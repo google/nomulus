@@ -36,6 +36,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.testing.TestLogHandler;
 import google.registry.eppserver.metric.EppPrometheusMetrics;
 import google.registry.eppserver.metric.FrontendMetrics;
 import google.registry.eppserver.quota.EppServerQuotaManager;
@@ -44,6 +45,7 @@ import google.registry.request.RequestHandler;
 import google.registry.testing.FakeClock;
 import google.registry.util.FakeHttpServletRequest;
 import google.registry.util.FakeHttpServletResponse;
+import google.registry.util.JdkLoggerConfig;
 import google.registry.util.ProxyHttpHeaders;
 import google.registry.util.X509Utils;
 import io.netty.buffer.ByteBuf;
@@ -52,6 +54,13 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.CorruptedFrameException;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.Attribute;
 import io.netty.util.DefaultAttributeMap;
 import io.netty.util.concurrent.DefaultPromise;
@@ -59,6 +68,7 @@ import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import io.netty.util.concurrent.Promise;
 import io.netty.util.concurrent.ScheduledFuture;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.security.cert.X509Certificate;
@@ -66,8 +76,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.logging.Level;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
+import javax.net.ssl.SSLHandshakeException;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -98,9 +111,11 @@ class EppServiceHandlerTest {
   private EppServiceHandler handler;
   private DefaultPromise<X509Certificate> certPromise;
   private DefaultAttributeMap attributeMap;
+  private final TestLogHandler logHandler = new TestLogHandler();
 
   @BeforeEach
   void setUp() {
+    JdkLoggerConfig.getConfig(EppServiceHandler.class).addHandler(logHandler);
     attributeMap = new DefaultAttributeMap();
     prometheusMetrics = new EppPrometheusMetrics();
     clock = new FakeClock(Instant.parse("2026-04-01T12:00:00.000Z"));
@@ -118,14 +133,15 @@ class EppServiceHandlerTest {
 
     handler.requestHandler = requestHandler;
 
-    when(ctx.channel()).thenReturn(channel);
-    when(ctx.executor()).thenReturn(executor);
+    lenient().when(ctx.channel()).thenReturn(channel);
+    lenient().when(ctx.executor()).thenReturn(executor);
     lenient().when(channel.isActive()).thenReturn(true);
     lenient()
         .when(channel.attr(any()))
         .thenAnswer(invocation -> attributeMap.attr(invocation.getArgument(0)));
 
-    doAnswer(
+    lenient()
+        .doAnswer(
             invocation -> {
               Runnable runnable = invocation.getArgument(0);
               runnable.run();
@@ -140,6 +156,11 @@ class EppServiceHandlerTest {
         .schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
 
     lenient().when(commandQuotaManager.acquireQuota(any(String.class))).thenReturn(true);
+  }
+
+  @AfterEach
+  void tearDown() {
+    JdkLoggerConfig.getConfig(EppServiceHandler.class).removeHandler(logHandler);
   }
 
   private void setUpSuccessfulHandshake() throws Exception {
@@ -778,5 +799,112 @@ class EppServiceHandlerTest {
     verify(ctx).close();
     assertThat(prometheusMetrics.renderMetrics())
         .contains("http_requests_total{method=\"hello\",code=\"500\"} 1\n");
+  }
+
+  @Test
+  void testExceptionCaught_expectedClientExceptionsLogWarningAndClose() {
+    ImmutableList<Throwable> expectedCauses =
+        ImmutableList.of(
+            new TooLongFrameException("frame too long"),
+            new CorruptedFrameException("negative length"),
+            ReadTimeoutException.INSTANCE,
+            new DecoderException(new SSLHandshakeException("bad cert")),
+            new IOException("Connection reset by peer"));
+
+    for (Throwable cause : expectedCauses) {
+      logHandler.clear();
+      handler.exceptionCaught(ctx, cause);
+      assertThat(logHandler.getStoredLogRecords()).hasSize(1);
+      assertThat(logHandler.getStoredLogRecords().getFirst().getLevel()).isEqualTo(Level.WARNING);
+      assertThat(logHandler.getStoredLogRecords().getFirst().getThrown()).isSameInstanceAs(cause);
+    }
+
+    verify(ctx, times(expectedCauses.size())).close();
+  }
+
+  @Test
+  void testExceptionCaught_unexpectedExceptionsLogSevereAndClose() {
+    ImmutableList<Throwable> unexpectedCauses =
+        ImmutableList.of(
+            new IllegalStateException("unexpected state"),
+            new DecoderException(new IllegalStateException("decoder bug")));
+
+    for (Throwable cause : unexpectedCauses) {
+      logHandler.clear();
+      handler.exceptionCaught(ctx, cause);
+      assertThat(logHandler.getStoredLogRecords()).hasSize(1);
+      assertThat(logHandler.getStoredLogRecords().getFirst().getLevel()).isEqualTo(Level.SEVERE);
+      assertThat(logHandler.getStoredLogRecords().getFirst().getThrown()).isSameInstanceAs(cause);
+    }
+
+    verify(ctx, times(unexpectedCauses.size())).close();
+  }
+
+  @Test
+  void testOversizedFrame_rejectedByDecoderClosesChannelAndReleasesIp() throws Exception {
+    DefaultPromise<X509Certificate> pipelineCertPromise =
+        new DefaultPromise<>(ImmediateEventExecutor.INSTANCE);
+    when(certificate.getEncoded()).thenReturn(new byte[] {1, 2, 3});
+    when(localConnectionLimiter.acquireIp("192.168.1.1")).thenReturn(true);
+    when(idTokenSupplier.get()).thenReturn("fake_id_token");
+    doAnswer(
+            invocation -> {
+              FakeHttpServletResponse rsp = invocation.getArgument(1);
+              rsp.getWriter().write("<epp><greeting/></epp>");
+              return null;
+            })
+        .when(requestHandler)
+        .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+
+    EppServiceHandler pipelineHandler =
+        new EppServiceHandler(
+            "<epp><hello/></epp>".getBytes(UTF_8),
+            metrics,
+            prometheusMetrics,
+            clock,
+            localConnectionLimiter,
+            commandQuotaManager,
+            idTokenSupplier,
+            "test-project",
+            10);
+    pipelineHandler.requestHandler = requestHandler;
+
+    EmbeddedChannel embeddedChannel =
+        new EmbeddedChannel(
+            new ChannelInitializer<>() {
+              @Override
+              protected void initChannel(Channel ch) {
+                ch.attr(CLIENT_CERTIFICATE_PROMISE_KEY).set(pipelineCertPromise);
+                ch.attr(REMOTE_ADDRESS_KEY).set("192.168.1.1");
+                ch.pipeline()
+                    .addLast(new LengthFieldBasedFrameDecoder(10_485_760, 0, 4, -4, 4))
+                    .addLast(pipelineHandler);
+              }
+            });
+    try {
+      pipelineCertPromise.setSuccess(certificate);
+      embeddedChannel.runPendingTasks();
+      assertThat(embeddedChannel.isActive()).isTrue();
+      verify(localConnectionLimiter).acquireIp("192.168.1.1");
+
+      // Send an RFC 5734 4-byte length prefix claiming 10 MiB + 1 byte.
+      ByteBuf oversizedHeader = Unpooled.buffer(4).writeInt(10_485_761);
+      embeddedChannel.writeInbound(oversizedHeader);
+      embeddedChannel.runPendingTasks();
+
+      assertThat(embeddedChannel.isOpen()).isFalse();
+      verify(localConnectionLimiter).releaseIp("192.168.1.1");
+      verify(requestHandler, times(1))
+          .handleRequest(any(FakeHttpServletRequest.class), any(FakeHttpServletResponse.class));
+      assertThat(
+              logHandler.getStoredLogRecords().stream()
+                  .anyMatch(
+                      record ->
+                          record.getLevel().equals(Level.WARNING)
+                              && record.getThrown() instanceof TooLongFrameException))
+          .isTrue();
+    } finally {
+      embeddedChannel.finishAndReleaseAll();
+    }
   }
 }

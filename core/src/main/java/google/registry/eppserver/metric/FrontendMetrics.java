@@ -92,6 +92,7 @@ public class FrontendMetrics extends BaseMetrics {
   @Override
   void resetMetrics() {
     totalConnectionsCounter.reset();
+    quotaRejectionsCounter.reset();
     activeConnections.clear();
     latencyMs.reset();
   }
@@ -100,13 +101,9 @@ public class FrontendMetrics extends BaseMetrics {
   public void registerActiveConnection(String protocol, String certHash, Channel channel) {
     totalConnectionsCounter.increment(protocol, certHash);
     ImmutableList<String> labels = ImmutableList.of(protocol, certHash);
-    ChannelGroup channelGroup;
-    if (activeConnections.containsKey(labels)) {
-      channelGroup = activeConnections.get(labels);
-    } else {
-      channelGroup = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
-      activeConnections.put(labels, channelGroup);
-    }
+    ChannelGroup channelGroup =
+        activeConnections.computeIfAbsent(
+            labels, _ -> new DefaultChannelGroup(GlobalEventExecutor.INSTANCE));
     channelGroup.add(channel);
   }
 
