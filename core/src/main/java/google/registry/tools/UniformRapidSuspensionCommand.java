@@ -37,6 +37,7 @@ import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.eppinput.EppExtensions;
 import google.registry.model.eppinput.EppInput;
 import google.registry.model.host.Host;
+import google.registry.model.tld.RegistryLockDao;
 import google.registry.tools.params.NameserversParameter;
 import jakarta.xml.bind.annotation.adapters.HexBinaryAdapter;
 import java.time.Instant;
@@ -135,6 +136,22 @@ final class UniformRapidSuspensionCommand extends MutatingEppToolCommand {
     checkArgument(missingHosts.isEmpty(), "Hosts do not exist: %s", missingHosts);
     checkArgument(
         locksToPreserve.isEmpty() || undo, "Locks can only be preserved when running with --undo");
+    if (!undo) {
+      tm().transact(() -> RegistryLockDao.getMostRecentVerifiedLockByRepoId(domain.getRepoId()))
+          .filter(
+              lock ->
+                  lock.isLocked()
+                      && !lock.isSuperuser()
+                      && lock.getRegistrarId().equals(domain.getCurrentSponsorRegistrarId()))
+          .ifPresent(
+              lock -> {
+                throw new IllegalArgumentException(
+                    String.format(
+                        "Domain %s has an active registrar registry lock; run lock_domain first"
+                            + " to apply an admin lock before running uniform_rapid_suspension",
+                        domain.getDomainName()));
+              });
+    }
     existingNameservers = getExistingNameservers(domain);
     existingLocks = getExistingLocks(domain);
     existingDsData = getExistingDsData(domain);
