@@ -17,6 +17,7 @@ These aren't built in to the static code analysis tools we use (e.g. Checkstyle,
 Error Prone) so we must write them manually.
 """
 
+import glob
 import json
 import os
 import subprocess
@@ -299,12 +300,98 @@ def verify_flyway_index():
   return not success
 
 
+def _is_skipped_path(rel_path: str, *, is_dir: bool) -> bool:
+  candidate = '/' + rel_path.replace(os.sep, '/')
+  if is_dir:
+    candidate += '/'
+  return any(pattern in candidate for pattern in UNIVERSALLY_SKIPPED_PATTERNS)
+
+
+def find_unittest_modules(directory: str) -> List[Tuple[str, List[str]]]:
+  """Returns sorted (root_dir, module_names) pairs for *_test.py files.
+
+  Walks directory without following symlinks and skips __pycache__, symlinked
+  entries, and UNIVERSALLY_SKIPPED_PATTERNS, avoiding unittest discover's
+  recursive import of __init__.py inside skipped or symlinked directories.
+  Each *_test.py file runs as a standalone module from its containing
+  directory (including hyphenated subdirectories).
+  """
+  base = os.path.normpath(directory)
+  if os.path.islink(base):
+    return []
+  grouped = []
+  for root, dirnames, filenames in os.walk(base, followlinks=False):
+    dirnames[:] = [
+        name
+        for name in sorted(dirnames)
+        if name != '__pycache__'
+        and not os.path.islink(os.path.join(root, name))
+        and not _is_skipped_path(
+            os.path.relpath(os.path.join(root, name), base), is_dir=True
+        )
+    ]
+    modules = [
+        name[:-3]
+        for name in sorted(filenames)
+        if name.endswith('_test.py')
+        and not os.path.islink(os.path.join(root, name))
+        and os.path.isfile(os.path.join(root, name))
+        and not _is_skipped_path(
+            os.path.relpath(os.path.join(root, name), base), is_dir=False
+        )
+    ]
+    if modules:
+      grouped.append((root, modules))
+  return sorted(grouped)
+
+
+def run_unittest_suite(directory: str) -> bool:
+  """Discovers and runs *_test.py under directory; returns True on failure."""
+  failed = False
+  for start_dir, modules in find_unittest_modules(directory):
+    env = dict(os.environ)
+    abs_start = os.path.abspath(start_dir)
+    existing = env.get('PYTHONPATH')
+    env['PYTHONPATH'] = (
+        f'{abs_start}{os.pathsep}{existing}' if existing else abs_start
+    )
+    result = subprocess.run(
+        [sys.executable, '-B', '-m', 'unittest', *modules],
+        env=env,
+        check=False,
+    )
+    if result.returncode != 0:
+      print(
+          f'Python unit tests failed in {start_dir}/ '
+          f'(exit code {result.returncode}).',
+          flush=True,
+      )
+      failed = True
+  return failed
+
+
+def verify_config_scripts():
+  """Runs unit tests for config scripts."""
+  return run_unittest_suite('config')
+
+
 def verify_release_scripts():
-  """Runs unit tests for release preparation shell scripts."""
-  result = subprocess.run(
-      ['bash', 'release/prepare_release_tree_test.sh'], check=False
-  )
-  return result.returncode != 0
+  """Runs unit tests for release scripts.
+
+  Python *_test.py modules are discovered recursively under release/, while
+  release/*_test.sh matches top-level shell tests only.
+  """
+  failed = run_unittest_suite('release')
+  for script in sorted(glob.glob('release/*_test.sh')):
+    result = subprocess.run(['bash', script], check=False)
+    if result.returncode != 0:
+      print(
+          f'Release script test failed: {script} '
+          f'(exit code {result.returncode}).',
+          flush=True,
+      )
+      failed = True
+  return failed
 
 
 def verify_agent_scripts():
@@ -342,6 +429,7 @@ if __name__ == "__main__":
   # index is up-to-date.  It's quicker to do it here than in the unit tests:
   # when we put it here it fails fast before all of the tests are run.
   failed |= verify_flyway_index()
+  failed |= verify_config_scripts()
   failed |= verify_release_scripts()
   failed |= verify_agent_scripts()
 

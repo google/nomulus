@@ -12,7 +12,7 @@ You will need the following programs installed on your local machine:
 *   [Git](https://git-scm.com/) version control system.
 *   Docker (confirm with `docker info` no permission issues, use `sudo groupadd
     docker` for sudoless docker).
-*   Python version 3.7 or newer.
+*   Python version 3.9 or newer.
 *   gnupg2 (e.g. in run `sudo apt install gnupg2` in Debian-like Linuxes)
 
 **Note:** The instructions in this document have only been tested on Linux. They
