@@ -88,8 +88,8 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: epp-server
-  minReplicas: 8
-  maxReplicas: 16
+  minReplicas: 16
+  maxReplicas: 24
   behavior:
     scaleDown:
       stabilizationWindowSeconds: 3600

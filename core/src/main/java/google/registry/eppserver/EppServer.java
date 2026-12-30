@@ -14,14 +14,18 @@
 
 package google.registry.eppserver;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static google.registry.eppserver.Protocol.PROTOCOL_KEY;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.FluentLogger;
 import google.registry.eppserver.EppServerModule.EppServerComponent;
 import google.registry.eppserver.Protocol.FrontendProtocol;
 import google.registry.eppserver.handler.EppServiceHandler;
+import google.registry.eppserver.metric.EppPrometheusMetrics;
 import google.registry.eppserver.metric.PrometheusMetricsServer;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -34,12 +38,17 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
-import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.MultithreadEventExecutorGroup;
+import io.netty.util.concurrent.SingleThreadEventExecutor;
 import jakarta.inject.Provider;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.HashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadFactory;
 
 /** An integrated EPP server that listens for EPP traffic and processes it in-process. */
 public class EppServer {
@@ -52,12 +61,99 @@ public class EppServer {
   private final PrometheusMetricsServer prometheusMetricsServer;
   private final HashMap<Integer, Channel> portToChannelMap = new HashMap<>();
   private final EventLoopGroup eventGroup = new NioEventLoopGroup();
-  private final EventExecutorGroup businessGroup =
-      new DefaultEventExecutorGroup(Math.max(4, Runtime.getRuntime().availableProcessors() * 4));
+  private final EventExecutorGroup businessGroup;
 
   public EppServer(EppServerComponent eppServerComponent) {
+    this(eppServerComponent, Ticker.systemTicker());
+  }
+
+  @VisibleForTesting
+  EppServer(EppServerComponent eppServerComponent, Ticker ticker) {
     this.protocols = ImmutableSet.copyOf(eppServerComponent.protocols());
     this.prometheusMetricsServer = eppServerComponent.prometheusMetricsServer();
+    this.businessGroup =
+        createBusinessGroup(
+            Math.max(4, Runtime.getRuntime().availableProcessors() * 4),
+            eppServerComponent.eppPrometheusMetrics(),
+            ticker);
+  }
+
+  @VisibleForTesting
+  static EventExecutorGroup createBusinessGroup(
+      int nThreads, EppPrometheusMetrics prometheusMetrics, Ticker ticker) {
+    return new QueueWaitEventExecutorGroup(nThreads, prometheusMetrics, ticker);
+  }
+
+  /**
+   * Drop-in replacement for {@code DefaultEventExecutorGroup} whose child executors measure
+   * off-loop enqueue-to-start wait time into {@link EppPrometheusMetrics}.
+   */
+  private static final class QueueWaitEventExecutorGroup extends MultithreadEventExecutorGroup {
+    QueueWaitEventExecutorGroup(
+        int nThreads, EppPrometheusMetrics prometheusMetrics, Ticker ticker) {
+      super(nThreads, (ThreadFactory) null, checkNotNull(prometheusMetrics), checkNotNull(ticker));
+    }
+
+    @Override
+    protected EventExecutor newChild(Executor executor, Object... args) {
+      return new QueueWaitEventExecutor(
+          this, executor, (EppPrometheusMetrics) args[0], (Ticker) args[1]);
+    }
+  }
+
+  private static final class QueueWaitEventExecutor extends SingleThreadEventExecutor {
+    private final EppPrometheusMetrics prometheusMetrics;
+    private final Ticker ticker;
+
+    QueueWaitEventExecutor(
+        EventExecutorGroup parent,
+        Executor executor,
+        EppPrometheusMetrics prometheusMetrics,
+        Ticker ticker) {
+      super(parent, executor, /* addTaskWakesUp= */ true);
+      this.prometheusMetrics = prometheusMetrics;
+      this.ticker = ticker;
+    }
+
+    @Override
+    protected void run() {
+      for (; ; ) {
+        Runnable task = takeTask();
+        if (task != null) {
+          runTask(task);
+          updateLastExecutionTime();
+        }
+        if (confirmShutdown()) {
+          break;
+        }
+      }
+    }
+
+    @Override
+    public void execute(Runnable task) {
+      super.execute(wrapOffLoopTask(task));
+    }
+
+    @Override
+    public void lazyExecute(Runnable task) {
+      super.lazyExecute(wrapOffLoopTask(task));
+    }
+
+    private Runnable wrapOffLoopTask(Runnable task) {
+      if (task == null || inEventLoop()) {
+        return task;
+      }
+      long enqueueNanos = ticker.read();
+      return () -> {
+        try {
+          long queueWaitNanos = Math.max(0L, ticker.read() - enqueueNanos);
+          prometheusMetrics.recordBusinessGroupQueueWait(Duration.ofNanos(queueWaitNanos));
+        } catch (RuntimeException e) {
+          logger.atWarning().withCause(e).log("Failed to record EPP businessGroup queue wait");
+        }
+        task.run();
+      };
+    }
   }
 
   private class ServerChannelInitializer extends ChannelInitializer<NioSocketChannel> {
