@@ -3,6 +3,14 @@ apiVersion: skaffold/v4beta7
 kind: Config
 metadata:
   name: nomulus-skaffold
+deploy:
+  kubectl: {}
+  statusCheck: true
+  statusCheckDeadlineSeconds: 600
+  # Tolerate transient pod preemptions or restarts (e.g., GKE Autopilot node
+  # scale-up during canary bursts) until the status-check deadline instead of
+  # failing fast while Kubernetes replaces the pod.
+  tolerateFailuresUntilDeadline: true
 profiles:
 - name: crash
   # Note: The stable profile intentionally includes partial-phase-5 manifests alongside
@@ -34,8 +42,6 @@ profiles:
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-crash-console.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-crash-frontend.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-crash-pubapi.yaml
-  deploy:
-    kubectl: { }
 - name: crash-partial-phase-1
   manifests:
     rawYaml:
@@ -44,8 +50,6 @@ profiles:
     - ../../jetty/kubernetes/nomulus-crash-frontend-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-crash-pubapi-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-crash-epp-server-partial-phase-1.yaml
-  deploy:
-    kubectl: { }
 - name: crash-partial-phase-5
   manifests:
     rawYaml:
@@ -54,8 +58,6 @@ profiles:
     - ../../jetty/kubernetes/nomulus-crash-frontend-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-crash-pubapi-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-crash-epp-server-partial-phase-5.yaml
-  deploy:
-    kubectl: { }
 - name: sandbox
   # Note: The stable profile intentionally includes partial-phase-5 manifests alongside
   # primary workloads. This ensures that the candidate image is deployed across both deployments,
@@ -86,8 +88,6 @@ profiles:
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-sandbox-console.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-sandbox-frontend.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-sandbox-pubapi.yaml
-  deploy:
-    kubectl: { }
 - name: sandbox-partial-phase-1
   manifests:
     rawYaml:
@@ -96,8 +96,6 @@ profiles:
     - ../../jetty/kubernetes/nomulus-sandbox-frontend-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-sandbox-pubapi-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-sandbox-epp-server-partial-phase-1.yaml
-  deploy:
-    kubectl: { }
 - name: sandbox-partial-phase-5
   manifests:
     rawYaml:
@@ -106,8 +104,6 @@ profiles:
     - ../../jetty/kubernetes/nomulus-sandbox-frontend-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-sandbox-pubapi-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-sandbox-epp-server-partial-phase-5.yaml
-  deploy:
-    kubectl: { }
 - name: production
   # Note: The stable profile intentionally includes partial-phase-5 manifests alongside
   # primary workloads. This ensures that the candidate image is deployed across both deployments,
@@ -138,8 +134,6 @@ profiles:
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-production-console.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-production-frontend.yaml
     - ../../jetty/kubernetes/gateway/nomulus-backend-policy-production-pubapi.yaml
-  deploy:
-    kubectl: { }
 - name: production-partial-phase-1
   manifests:
     rawYaml:
@@ -148,8 +142,6 @@ profiles:
     - ../../jetty/kubernetes/nomulus-production-frontend-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-production-pubapi-partial-phase-1.yaml
     - ../../jetty/kubernetes/nomulus-production-epp-server-partial-phase-1.yaml
-  deploy:
-    kubectl: { }
 - name: production-partial-phase-5
   manifests:
     rawYaml:
@@ -158,5 +150,3 @@ profiles:
     - ../../jetty/kubernetes/nomulus-production-frontend-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-production-pubapi-partial-phase-5.yaml
     - ../../jetty/kubernetes/nomulus-production-epp-server-partial-phase-5.yaml
-  deploy:
-    kubectl: { }
