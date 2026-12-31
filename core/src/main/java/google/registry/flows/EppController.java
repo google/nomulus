@@ -35,6 +35,7 @@ import google.registry.model.eppoutput.Result.Code;
 import google.registry.monitoring.whitebox.EppMetric;
 import jakarta.inject.Inject;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
  * An implementation of the EPP command/response protocol.
@@ -62,6 +63,28 @@ public final class EppController {
       boolean isDryRun,
       boolean isSuperuser,
       byte[] inputXmlBytes) {
+    return handleEppCommand(
+        sessionMetadata,
+        credentials,
+        eppRequestSource,
+        isDryRun,
+        isSuperuser,
+        inputXmlBytes,
+        /* actorEmail= */ null);
+  }
+
+  /**
+   * Reads EPP XML, executes the matching flow with optional actor attribution, and returns an
+   * {@link EppOutput}.
+   */
+  public EppOutput handleEppCommand(
+      SessionMetadata sessionMetadata,
+      TransportCredentials credentials,
+      EppRequestSource eppRequestSource,
+      boolean isDryRun,
+      boolean isSuperuser,
+      byte[] inputXmlBytes,
+      @Nullable String actorEmail) {
     eppMetricBuilder.setRegistrarId(Optional.ofNullable(sessionMetadata.getRegistrarId()));
     try {
       EppInput eppInput;
@@ -98,17 +121,21 @@ public final class EppController {
           eppMetricBuilder.setTlds(extractTlds(eppInput.getTargetIds()));
         }
       }
-      EppOutput output = runFlowConvertEppErrors(flowComponentBuilder
-          .flowModule(new FlowModule.Builder()
-              .setSessionMetadata(sessionMetadata)
-              .setCredentials(credentials)
-              .setEppRequestSource(eppRequestSource)
-              .setIsDryRun(isDryRun)
-              .setIsSuperuser(isSuperuser)
-              .setInputXmlBytes(inputXmlBytes)
-              .setEppInput(eppInput)
-              .build())
-          .build());
+      EppOutput output =
+          runFlowConvertEppErrors(
+              flowComponentBuilder
+                  .flowModule(
+                      new FlowModule.Builder()
+                          .setSessionMetadata(sessionMetadata)
+                          .setCredentials(credentials)
+                          .setEppRequestSource(eppRequestSource)
+                          .setIsDryRun(isDryRun)
+                          .setIsSuperuser(isSuperuser)
+                          .setActorEmail(actorEmail)
+                          .setInputXmlBytes(inputXmlBytes)
+                          .setEppInput(eppInput)
+                          .build())
+                  .build());
       if (output.isResponse()) {
         eppMetricBuilder.setStatus(output.getResponse().getResult().getCode());
       }

@@ -186,7 +186,7 @@ public class EppToolVerifier {
     return URLDecoder.decode(map.get("xml"), UTF_8);
   }
 
-  private EppToolVerifier verifySentContents(String expectedXmlContent) throws Exception {
+  EppToolVerifier verifySentContents(String expectedXmlContent) throws Exception {
     setArgumentsIfNeeded();
     assertThat(capturedParams.size()).isGreaterThan(paramIndex);
     assertXmlEquals(expectedXmlContent, prettyPrint(bytesToXml(capturedParams.get(paramIndex))));

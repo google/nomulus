@@ -31,6 +31,7 @@ import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_CREATE;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_DELETE;
 import static google.registry.model.reporting.HistoryEntry.Type.DOMAIN_TRANSFER_REQUEST;
 import static google.registry.model.tld.Tld.TldState.PREDELEGATION;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.assertBillingEvents;
 import static google.registry.testing.DatabaseHelper.assertDomainDnsRequests;
 import static google.registry.testing.DatabaseHelper.assertPollMessages;
@@ -89,6 +90,8 @@ import google.registry.model.billing.BillingCancellation;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.domain.GracePeriod;
 import google.registry.model.domain.RegistryLock;
@@ -1440,6 +1443,14 @@ class DomainDeleteFlowTest extends ResourceFlowTestCase<DomainDeleteFlow, Domain
                 .setRelockDuration(Duration.ofHours(6))
                 .build());
     RegistryLock pendingLock = saveDomainLock("code2", /* verified= */ false);
+    DomainAdminServerStatus adminHold =
+        DomainAdminServerStatus.create(
+            domain.getRepoId(),
+            StatusValue.SERVER_HOLD,
+            "admin@example.com",
+            TIME_BEFORE_FLOW,
+            "policy");
+    tm().transact(() -> DomainAdminServerStatusDao.save(adminHold));
     Instant deleteTime = TIME_BEFORE_FLOW.plusMillis(1);
     clock.setTo(deleteTime);
 
@@ -1460,6 +1471,9 @@ class DomainDeleteFlowTest extends ResourceFlowTestCase<DomainDeleteFlow, Domain
     assertThat(reloadedVerified.getUnlockRequestTime()).isEmpty();
     assertThat(reloadedVerified.getRelockDuration()).isEmpty();
     assertThat(getRegistryLockByRevisionId(pendingLock.getRevisionId())).isEmpty();
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .containsExactly(adminHold);
   }
 
   @Test
@@ -1467,6 +1481,15 @@ class DomainDeleteFlowTest extends ResourceFlowTestCase<DomainDeleteFlow, Domain
     setUpSuperuserDelete("0", "0");
     RegistryLock openLock = saveDomainLock("code1", /* verified= */ true);
     RegistryLock pendingLock = saveDomainLock("code2", /* verified= */ false);
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.save(
+                    DomainAdminServerStatus.create(
+                        domain.getRepoId(),
+                        StatusValue.SERVER_HOLD,
+                        "admin@example.com",
+                        TIME_BEFORE_FLOW,
+                        "policy")));
     Instant deleteTime = TIME_BEFORE_FLOW.plusMillis(1);
     clock.setTo(deleteTime);
 
@@ -1476,6 +1499,9 @@ class DomainDeleteFlowTest extends ResourceFlowTestCase<DomainDeleteFlow, Domain
     assertThat(reloadResourceByForeignKey()).isNull();
     assertThat(reloadLock(openLock).getUnlockCompletionTime()).hasValue(deleteTime);
     assertThat(getRegistryLockByRevisionId(pendingLock.getRevisionId())).isEmpty();
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
   }
 
   private void setUpSuperuserDelete(String rgpDays, String pendingDeleteDays) throws Exception {

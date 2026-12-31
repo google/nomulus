@@ -90,6 +90,8 @@ import google.registry.model.billing.BillingBase.RenewalPriceBehavior;
 import google.registry.model.billing.BillingEvent;
 import google.registry.model.billing.BillingRecurrence;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainCommand;
 import google.registry.model.domain.DomainCommand.Create;
 import google.registry.model.domain.DomainHistory;
@@ -467,6 +469,10 @@ public final class DomainCreateFlow implements MutatingFlow {
                 .setYears(years)
                 .build());
     persistEntityChanges(entityChanges);
+    if (reservationTypes.contains(NAME_COLLISION)) {
+      DomainAdminServerStatusDao.save(
+          DomainAdminServerStatus.create(repoId, SERVER_HOLD, "SYSTEM", now, "NAME_COLLISION"));
+    }
     if (recentlyDeletedDomain.isPresent() && tld.getTldType().equals(TldType.REAL)) {
       Optional<Domain> persistedDomain =
           entityChanges.getInserts().stream()

@@ -15,6 +15,7 @@
 package google.registry.ui.server.console.domains;
 
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.getOnlyHistoryEntryOfType;
 import static google.registry.testing.DatabaseHelper.loadByEntity;
 import static google.registry.testing.DatabaseHelper.loadRegistrar;
@@ -46,6 +47,8 @@ import google.registry.model.console.RegistrarRole;
 import google.registry.model.console.User;
 import google.registry.model.console.UserRoles;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.model.domain.DomainHistory;
 import google.registry.model.eppcommon.StatusValue;
 import google.registry.model.poll.PollMessage;
@@ -57,6 +60,7 @@ import google.registry.testing.FakeResponse;
 import google.registry.ui.server.console.ConsoleActionBaseTestCase;
 import google.registry.ui.server.console.ConsoleApiParams;
 import google.registry.ui.server.console.ConsoleHistoryDataAction;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
@@ -153,11 +157,37 @@ public class ConsoleBulkDomainActionTest extends ConsoleActionBaseTestCase {
     ConsoleUpdateHistory history = loadSingleton(ConsoleUpdateHistory.class).get();
     assertThat(history.getType()).isEqualTo(ConsoleUpdateHistory.Type.DOMAIN_SUSPEND);
     assertThat(history.getDescription()).hasValue("TheRegistrar|example.tld");
+    ImmutableList<DomainAdminServerStatus> adminRows =
+        tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId()));
+    assertThat(adminRows.stream().map(DomainAdminServerStatus::getStatus))
+        .containsExactlyElementsIn(serverSuspensionStatuses);
+    assertThat(
+            adminRows.stream()
+                .allMatch(row -> row.getAppliedBy().equals(Optional.of(fteUser.getEmailAddress()))))
+        .isTrue();
+    assertThat(
+            adminRows.stream()
+                .allMatch(row -> row.getReason().equals(Optional.of("Console suspension: test"))))
+        .isTrue();
   }
 
   @Test
   void testSuccess_unsuspend() throws Exception {
     persistResource(domain.asBuilder().addStatusValues(serverSuspensionStatuses).build());
+    Instant appliedTime = Instant.parse("2024-04-15T12:00:00.000Z");
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.saveAll(
+                    serverSuspensionStatuses.stream()
+                        .map(
+                            status ->
+                                DomainAdminServerStatus.create(
+                                    domain.getRepoId(),
+                                    status,
+                                    "admin@example.com",
+                                    appliedTime,
+                                    "test"))
+                        .toList()));
     ConsoleBulkDomainAction action =
         createAction(
             "UNSUSPEND",
@@ -178,6 +208,9 @@ public class ConsoleBulkDomainActionTest extends ConsoleActionBaseTestCase {
     ConsoleUpdateHistory history = loadSingleton(ConsoleUpdateHistory.class).get();
     assertThat(history.getType()).isEqualTo(ConsoleUpdateHistory.Type.DOMAIN_UNSUSPEND);
     assertThat(history.getDescription()).hasValue("TheRegistrar|example.tld");
+    assertThat(
+            tm().transact(() -> DomainAdminServerStatusDao.loadByDomainRepoId(domain.getRepoId())))
+        .isEmpty();
   }
 
   @Test

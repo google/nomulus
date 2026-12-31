@@ -16,15 +16,21 @@ package google.registry.ui.server.console;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static google.registry.model.eppcommon.StatusValue.SERVER_HOLD;
+import static google.registry.model.eppcommon.StatusValue.SERVER_UPDATE_PROHIBITED;
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
 import static google.registry.testing.DatabaseHelper.persistActiveDomain;
 import static google.registry.testing.DatabaseHelper.persistDomainAsDeleted;
 import static google.registry.util.DateTimeUtils.minusDays;
 import static jakarta.servlet.http.HttpServletResponse.SC_BAD_REQUEST;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import google.registry.model.ForeignKeyUtils;
 import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainAdminServerStatus;
+import google.registry.model.domain.DomainAdminServerStatusDao;
 import google.registry.request.Action;
 import google.registry.request.auth.AuthResult;
 import google.registry.testing.ConsoleApiParamsUtils;
@@ -59,6 +65,41 @@ public class ConsoleDomainListActionTest extends ConsoleActionBaseTestCase {
     assertThat(result.checkpointTime).isEqualTo(clock.now());
     assertThat(result.domains.stream().anyMatch(d -> d.getDomainName().equals("deleted.tld")))
         .isFalse();
+    assertThat(result.adminServerStatusesByDomain).isEmpty();
+  }
+
+  @Test
+  void testSuccess_includesAdminServerStatusesWithoutInternalMetadata() {
+    Instant appliedTime = Instant.parse("2024-04-15T12:00:00.000Z");
+    Domain target = ForeignKeyUtils.loadResource(Domain.class, "0exists.tld", appliedTime).get();
+    tm().transact(
+            () ->
+                DomainAdminServerStatusDao.saveAll(
+                    ImmutableList.of(
+                        DomainAdminServerStatus.create(
+                            target.getRepoId(),
+                            SERVER_UPDATE_PROHIBITED,
+                            "secret-operator@example.com",
+                            appliedTime,
+                            "Secret internal reason"),
+                        DomainAdminServerStatus.create(
+                            target.getRepoId(),
+                            SERVER_HOLD,
+                            "secret-operator@example.com",
+                            appliedTime,
+                            "Secret hold reason"))));
+
+    ConsoleDomainListAction action = createAction("TheRegistrar");
+    action.run();
+
+    DomainListResult result = GSON.fromJson(response.getPayload(), DomainListResult.class);
+    assertThat(result.adminServerStatusesByDomain)
+        .containsExactly("0exists.tld", ImmutableList.of(SERVER_HOLD, SERVER_UPDATE_PROHIBITED));
+    assertThat(response.getPayload()).doesNotContain("appliedBy");
+    assertThat(response.getPayload()).doesNotContain("appliedTime");
+    assertThat(response.getPayload()).doesNotContain("reason");
+    assertThat(response.getPayload()).doesNotContain("secret-operator@example.com");
+    assertThat(response.getPayload()).doesNotContain("Secret internal reason");
   }
 
   @Test
