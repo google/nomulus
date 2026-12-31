@@ -387,6 +387,45 @@ public final class RegistryLockDaoTest extends EntityTestCase {
   }
 
   @Test
+  void testHasUnexpiredPendingLockRequest() {
+    saveRegistryLock(
+        createLock("111111111ABCDEFGHJKLMNPQRSTUVWXY")
+            .setRepoId("otherRepoId")
+            .setDomainName("other.test")
+            .build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasUnexpiredPendingLockRequest("repoId", fakeClock.now())))
+        .isFalse();
+
+    saveRegistryLock(
+        createLock("222222222ABCDEFGHJKLMNPQRSTUVWXY")
+            .setLockCompletionTime(fakeClock.now())
+            .build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasUnexpiredPendingLockRequest("repoId", fakeClock.now())))
+        .isFalse();
+
+    saveRegistryLock(createLock("333333333ABCDEFGHJKLMNPQRSTUVWXY").isSuperuser(true).build());
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasUnexpiredPendingLockRequest("repoId", fakeClock.now())))
+        .isTrue();
+
+    // Once the pending lock expires (>= 1h), it is no longer treated as active.
+    fakeClock.advanceBy(Duration.ofHours(1));
+    assertThat(
+            tm().transact(
+                    () ->
+                        RegistryLockDao.hasUnexpiredPendingLockRequest("repoId", fakeClock.now())))
+        .isFalse();
+  }
+
+  @Test
   void testCloseOpenLocksForRepoId_closesVerifiedAndDeletesUnverifiedForRepoOnly() {
     Instant earlier = fakeClock.now();
     RegistryLock openVerified =

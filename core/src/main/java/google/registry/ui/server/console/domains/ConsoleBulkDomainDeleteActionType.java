@@ -17,39 +17,28 @@ package google.registry.ui.server.console.domains;
 import com.google.gson.JsonElement;
 import google.registry.model.console.ConsolePermission;
 import google.registry.model.console.ConsoleUpdateHistory;
+import google.registry.model.domain.Domain;
+import google.registry.model.domain.DomainCommand;
+import google.registry.model.eppinput.EppExtensions;
+import google.registry.model.eppinput.EppInput;
 
 /** An action that will run a delete EPP command on the given domain. */
 public class ConsoleBulkDomainDeleteActionType extends ConsoleDomainActionType {
-
-  private static final String DOMAIN_DELETE_XML =
-"""
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<epp xmlns="urn:ietf:params:xml:ns:epp-1.0">
-  <command>
-    <delete>
-      <domain:delete
-       xmlns:domain="urn:ietf:params:xml:ns:domain-1.0">
-        <domain:name>%DOMAIN_NAME%</domain:name>
-      </domain:delete>
-    </delete>
-    <extension>
-      <metadata:metadata xmlns:metadata="urn:google:params:xml:ns:metadata-1.0">
-        <metadata:reason>%REASON%</metadata:reason>
-        <metadata:requestedByRegistrar>true</metadata:requestedByRegistrar>
-      </metadata:metadata>
-    </extension>
-    <clTRID>RegistryConsole</clTRID>
-  </command>
-</epp>\
-""";
 
   public ConsoleBulkDomainDeleteActionType(JsonElement jsonElement) {
     super(jsonElement);
   }
 
   @Override
-  protected String getXmlTemplate() {
-    return DOMAIN_DELETE_XML;
+  ActionPlan planForDomain(Domain domain, String registryAdminClientId) {
+    DomainCommand.Delete deleteCommand = new DomainCommand.Delete();
+    deleteCommand.setTargetId(domain.getDomainName());
+    return new ActionPlan.ExecuteEpp(
+        marshalEppInput(
+            EppInput.create(
+                    EppInput.Delete.create(deleteCommand),
+                    EppExtensions.toolMetadata(getReason(), true))
+                .withClTrid("RegistryConsole")));
   }
 
   @Override

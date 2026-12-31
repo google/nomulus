@@ -14,52 +14,88 @@
 
 package google.registry.ui.server.console.domains;
 
+import static google.registry.persistence.transaction.TransactionManagerFactory.tm;
+import static google.registry.tools.LockOrUnlockDomainCommand.REGISTRY_LOCK_STATUSES;
+import static google.registry.ui.server.console.domains.ConsoleBulkDomainSuspendActionType.SUSPEND_STATUSES;
+import static google.registry.ui.server.console.domains.ConsoleBulkDomainSuspendActionType.marshalStatusUpdateXml;
+import static google.registry.ui.server.console.domains.ConsoleBulkDomainSuspendActionType.rejectDisallowedDomainState;
+
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.gson.JsonElement;
 import google.registry.model.console.ConsolePermission;
 import google.registry.model.console.ConsoleUpdateHistory;
+import google.registry.model.domain.Domain;
+import google.registry.model.eppcommon.StatusValue;
+import google.registry.model.eppoutput.Result;
+import java.time.Instant;
+import java.util.Collections;
+import java.util.Optional;
 
-/** An action that will unsuspend the given domain, removing all 5 server*Prohibited statuses. */
+/**
+ * An action that will unsuspend the given domain, removing present suspension statuses while
+ * preserving any active verified registry lock.
+ */
 public class ConsoleBulkDomainUnsuspendActionType extends ConsoleDomainActionType {
 
-  private static final String DOMAIN_SUSPEND_XML =
-"""
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<epp
-  xmlns="urn:ietf:params:xml:ns:epp-1.0">
-  <command>
-    <update>
-      <domain:update
-        xmlns:domain="urn:ietf:params:xml:ns:domain-1.0">
-        <domain:name>%DOMAIN_NAME%</domain:name>
-        <domain:add></domain:add>
-        <domain:rem>
-          <domain:status s="serverDeleteProhibited" lang="en"></domain:status>
-          <domain:status s="serverHold" lang="en"></domain:status>
-          <domain:status s="serverRenewProhibited" lang="en"></domain:status>
-          <domain:status s="serverTransferProhibited" lang="en"></domain:status>
-          <domain:status s="serverUpdateProhibited" lang="en"></domain:status>
-        </domain:rem>
-      </domain:update>
-    </update>
-    <extension>
-      <metadata:metadata
-        xmlns:metadata="urn:google:params:xml:ns:metadata-1.0">
-        <metadata:reason>Console unsuspension: %REASON%</metadata:reason>
-        <metadata:requestedByRegistrar>false</metadata:requestedByRegistrar>
-      </metadata:metadata>
-    </extension>
-    <clTRID>RegistryConsole</clTRID>
-  </command>
-</epp>\
-""";
+  private static final ImmutableSet<StatusValue> SUSPENSION_INDICATOR_STATUSES =
+      Sets.difference(SUSPEND_STATUSES, REGISTRY_LOCK_STATUSES).immutableCopy();
 
   public ConsoleBulkDomainUnsuspendActionType(JsonElement jsonElement) {
     super(jsonElement);
   }
 
   @Override
-  protected String getXmlTemplate() {
-    return DOMAIN_SUSPEND_XML;
+  ActionPlan planForDomain(Domain domain, String registryAdminClientId) {
+    Optional<ActionPlan> disallowed = rejectDisallowedDomainState(domain);
+    if (disallowed.isPresent()) {
+      return disallowed.get();
+    }
+    boolean hasActiveLock = hasActiveVerifiedRegistryLock(domain.getRepoId());
+    Optional<ActionPlan> inconsistentLock = rejectInconsistentRegistryLock(domain, hasActiveLock);
+    if (inconsistentLock.isPresent()) {
+      return inconsistentLock.get();
+    }
+    ImmutableSet<StatusValue> domainStatuses = domain.getStatusValues();
+    if (Collections.disjoint(domainStatuses, SUSPENSION_INDICATOR_STATUSES)) {
+      return new ActionPlan.Noop();
+    }
+    Optional<ActionPlan> pendingLock = rejectPendingLockRequest(domain);
+    if (pendingLock.isPresent()) {
+      return pendingLock.get();
+    }
+    if (!hasActiveLock
+        && !Collections.disjoint(domainStatuses, REGISTRY_LOCK_STATUSES)
+        && !domainStatuses.containsAll(SUSPEND_STATUSES)) {
+      return new ActionPlan.Reject(
+          Result.Code.STATUS_PROHIBITS_OPERATION,
+          String.format(
+              "Domain %s has partial server lock statuses without an active registry lock;"
+                  + " use the nomulus CLI to unsuspend it",
+              domain.getDomainName()));
+    }
+    if (!hasActiveLock) {
+      Optional<Instant> pendingRelockTime =
+          getPendingAutomatedRelockTime(domain, registryAdminClientId);
+      if (pendingRelockTime.isPresent() && !tm().getTxTime().isBefore(pendingRelockTime.get())) {
+        return new ActionPlan.Reject(
+            Result.Code.STATUS_PROHIBITS_OPERATION,
+            String.format(
+                "Domain %s has an overdue automated registry relock; use the nomulus CLI to"
+                    + " reconcile it",
+                domain.getDomainName()));
+      }
+    }
+    ImmutableSet<StatusValue> removableStatuses =
+        hasActiveLock ? SUSPENSION_INDICATOR_STATUSES : SUSPEND_STATUSES;
+    ImmutableSet<StatusValue> toRemove =
+        ImmutableSet.copyOf(Sets.intersection(removableStatuses, domainStatuses));
+    return new ActionPlan.ExecuteEpp(
+        marshalStatusUpdateXml(
+            domain.getDomainName(),
+            ImmutableSet.of(),
+            toRemove,
+            "Console unsuspension: " + getReason()));
   }
 
   @Override
