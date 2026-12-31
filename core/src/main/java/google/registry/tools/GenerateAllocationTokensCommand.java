@@ -306,7 +306,8 @@ class GenerateAllocationTokensCommand implements Command {
       allowedEppActions = ImmutableList.of();
     }
 
-    if (!isNullOrEmpty(tokenStatusTransitions)) {
+    if (tokenStatusTransitions != null) {
+      UpdateAllocationTokensCommand.validateTokenStatusTransitions(tokenStatusTransitions);
       // Don't allow bulk tokens to be created with a scheduled end time since this could allow
       // future domains to be attributed to the bulk pricing package and never be billed. Bulk
       // tokens should only be scheduled to end with a brief time period before the status
@@ -315,8 +316,7 @@ class GenerateAllocationTokensCommand implements Command {
       // TODO(b/261763205): Create a cleaner way to handle ending bulk pricing packages once we
       // actually have customers using them
       boolean hasEnding =
-          tokenStatusTransitions.containsValue(TokenStatus.ENDED)
-              || tokenStatusTransitions.containsValue(TokenStatus.CANCELLED);
+          tokenStatusTransitions.values().stream().anyMatch(AllocationToken::isTerminalStatus);
       checkArgument(
           !(BULK_PRICING.equals(tokenType) && hasEnding),
           "BULK_PRICING tokens should not be generated with ENDED or CANCELLED in their transition"

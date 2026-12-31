@@ -30,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.beust.jcommander.ParameterException;
 import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Iterables;
@@ -534,6 +535,43 @@ class GenerateAllocationTokensCommandTest extends CommandTestCase<GenerateAlloca
                 () -> runCommand("--number", "999", "--type", "DEFAULT_PROMO")))
         .hasMessageThat()
         .isEqualTo("For DEFAULT_PROMO tokens, must specify --token_status_transitions");
+  }
+
+  @Test
+  void testFailure_singleEntryTokenStatusTransitionsRejected() throws Exception {
+    for (String type :
+        ImmutableList.of("UNLIMITED_USE", "DEFAULT_PROMO", "SINGLE_USE", "BULK_PRICING")) {
+      command = newCommandInstance();
+      command.stringGenerator = new DeterministicStringGenerator(Alphabets.BASE_58);
+      IllegalArgumentException thrown =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  runCommand(
+                      "--number",
+                      "1",
+                      "--type",
+                      type,
+                      "--token_status_transitions",
+                      String.format("%s=NOT_STARTED", START_INSTANT)));
+      assertThat(thrown)
+          .hasMessageThat()
+          .isEqualTo(
+              "tokenStatusTransitions must contain at least one transition beyond NOT_STARTED");
+    }
+  }
+
+  @Test
+  void testFailure_emptyTokenStatusTransitionsRejected() {
+    IllegalArgumentException thrown =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runCommand(
+                    "--number", "1", "--type", "SINGLE_USE", "--token_status_transitions", ""));
+    assertThat(thrown)
+        .hasMessageThat()
+        .isEqualTo("tokenStatusTransitions map must start at START_INSTANT.");
   }
 
   @Test
