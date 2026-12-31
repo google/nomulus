@@ -468,8 +468,8 @@ eppServer:
   kmsKeyRing: your-kms-keyRing
   kmsCryptoKey: your-kms-cryptoKey
 
-  # Maximum input message length in bytes.
-  maxMessageLengthBytes: 1073741824
+  # Maximum input message length in bytes (10 MiB, matching the standalone proxy).
+  maxMessageLengthBytes: 10485760
   # Length of the header field in bytes (RFC 5734).
   headerLengthBytes: 4
   # Time after which an idle connection will be closed.
