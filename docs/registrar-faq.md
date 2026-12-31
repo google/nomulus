@@ -565,16 +565,43 @@ supported. For TLS v1.2, only the following cipher suites are supported:
 *   TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
 *   TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
 
-In addition, only RSA certificates with a public key length of 2048 bits or
-above, and ECDSA certificates using secp256r1 and secp384r1 curves are
-supported. Certificates must be valid at the time of the connection.
-Certificates issued on or after 2020-09-01 must have a validity period of 398 or
-fewer days. Certificates issued before 2020-09-01 must have a validity period of
-825 or fewer days.
+In addition, clients can authenticate their EPP TLS certificate in either of two
+ways:
 
-You will be asked to submit your certificate for allowlisting during the
-onboarding process. After completion of the onboarding process, you can use the
-support console to manage the certificate for your production account.
+*   **Hostname-based authentication (recommended, when enabled by the
+    registry):** Add allowed hostnames under **Settings > Security** and present
+    a valid certificate chain (leaf plus intermediates) from a publicly trusted
+    CA (Mozilla root program / JVM default trust store). This is recommended as
+    public CAs shorten certificate lifetimes, since routine renewals no longer
+    require updating the console. Standard TLS server certificates work
+    (`clientAuth` EKU is not required); self-signed and private-CA certificates
+    are not accepted.
+
+    *   **Matching:** Exact, case-insensitive ASCII match on SAN `dNSName`
+        entries only (no wildcards, Subject CN ignored, punycode/A-label for
+        IDNs). Forwarded SAN hostnames are capped at 4 KB (~115-135+ SANs may
+        truncate trailing entries).
+    *   **Key and validity rules:** Follows PKIX and CA/Browser Forum TLS
+        Baseline Requirements rather than the pinned-certificate limits below
+        (algorithms such as Ed25519 and curves such as `secp521r1` are
+        accepted), and expiration warning emails are skipped.
+    *   **Revocation:** To block a compromised certificate, add its unpadded
+        Base64 SHA-256 DER hash under **Settings > Security**. Updates take
+        effect within 10 minutes and are enforced at EPP `<login>` (existing
+        sessions stay open until disconnect).
+
+*   **Pinned certificates:** RSA keys must be at least 2048 bits; ECDSA keys
+    must use `secp256r1` or `secp384r1`. Certificates must be currently valid,
+    with a maximum validity of 398 days (issued on or after 2020-09-01) or 825
+    days (before 2020-09-01). This applies to primary, failover, and
+    migration-fallback pinned certificates.
+
+Submit your certificate or allowed hostnames during onboarding; afterward, you
+can manage pinned certificates, allowed hostnames, and revoked certificate
+hashes in the support console under **Settings > Security**. To migrate from
+pinning to hostname authentication without downtime, add your allowed hostnames
+while keeping your existing pinned certificate in place, then switch your EPP
+client to a publicly trusted certificate.
 
 **9.3 Is the use of SNI (Server Name Indication) required when connecting to the
 EPP endpoint?**

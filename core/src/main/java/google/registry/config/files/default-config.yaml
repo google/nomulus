@@ -577,7 +577,10 @@ dnsUpdate:
     Regards,
     %5$s
 
-# Configuration options for checking SSL certificates.
+# Configuration options for pinned client SSL certificates (CertificateChecker).
+# These limits and expiry emails apply only to pinned certificates; hostname-auth
+# certificates rely on PKIX trust-store validation and CA/Browser Forum rules
+# (so public-CA certs using e.g. Ed25519 or secp521r1 are permitted).
 sslCertificateValidation:
   # A map specifying the maximum amount of days the certificate can be valid.
   # The entry key is the date closest before the date the certificate was issued
