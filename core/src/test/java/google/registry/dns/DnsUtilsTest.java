@@ -85,6 +85,48 @@ public class DnsUtilsTest {
   }
 
   @Test
+  void testSuccess_hostRefreshWithDelay() {
+    tm().transact(
+            () ->
+                requestHostDnsRefresh(
+                    ImmutableList.of(hostName, "ns2.test.tld"), Duration.ofMinutes(2)));
+    ImmutableList<DnsRefreshRequest> requests =
+        loadAllOf(DnsRefreshRequest.class).stream()
+            .sorted(Comparator.comparing(DnsRefreshRequest::getName))
+            .collect(toImmutableList());
+    assertThat(requests).hasSize(2);
+    Instant expectedTime = Instant.parse("2020-02-02T01:25:45Z");
+    assertRequest(requests.get(0), TargetType.HOST, hostName, tld, expectedTime);
+    assertRequest(requests.get(1), TargetType.HOST, "ns2.test.tld", tld, expectedTime);
+  }
+
+  @Test
+  void testFailure_negativeDelay() {
+    Duration negativeDelay = Duration.ofSeconds(-1);
+    IllegalArgumentException hostThrown =
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                tm().transact(
+                        () -> requestHostDnsRefresh(ImmutableList.of(hostName), negativeDelay)));
+    assertThat(hostThrown).hasMessageThat().contains("Negative delay is not supported");
+    IllegalArgumentException domainThrown =
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> tm().transact(() -> requestDomainDnsRefresh(domainName, negativeDelay)));
+    assertThat(domainThrown).hasMessageThat().contains("Negative delay is not supported");
+    IllegalArgumentException domainBatchThrown =
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                tm().transact(
+                        () ->
+                            requestDomainDnsRefresh(ImmutableList.of(domainName), negativeDelay)));
+    assertThat(domainBatchThrown).hasMessageThat().contains("Negative delay is not supported");
+    assertThat(loadAllOf(DnsRefreshRequest.class)).isEmpty();
+  }
+
+  @Test
   void testSuccess_domainRefresh() {
     tm().transact(
             () -> requestDomainDnsRefresh(ImmutableList.of(domainName, "test2.tld", "test3.tld")));

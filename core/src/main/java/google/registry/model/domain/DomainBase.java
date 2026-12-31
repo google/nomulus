@@ -105,7 +105,7 @@ public class DomainBase extends EppResource {
   public static final int MAX_REGISTRATION_YEARS = 10;
 
   /** Status values which prohibit DNS information from being published. */
-  private static final ImmutableSet<StatusValue> DNS_PUBLISHING_PROHIBITED_STATUSES =
+  public static final ImmutableSet<StatusValue> DNS_PUBLISHING_PROHIBITED_STATUSES =
       ImmutableSet.of(
           StatusValue.CLIENT_HOLD,
           StatusValue.INACTIVE,
