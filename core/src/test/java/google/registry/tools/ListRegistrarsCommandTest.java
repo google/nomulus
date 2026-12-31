@@ -14,7 +14,24 @@
 
 package google.registry.tools;
 
+import static google.registry.request.JsonResponse.JSON_SAFETY_PREFIX;
+import static google.registry.tools.server.ListObjectsAction.FIELDS_PARAM;
+import static google.registry.tools.server.ListObjectsAction.FULL_FIELD_NAMES_PARAM;
+import static google.registry.tools.server.ListObjectsAction.PRINT_HEADER_ROW_PARAM;
+import static google.registry.tools.server.ListRegistrarsAction.FINGERPRINT_ONLY_PARAM;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+import com.beust.jcommander.ParameterException;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.net.MediaType;
 import google.registry.tools.server.ListRegistrarsAction;
+import org.junit.jupiter.api.Test;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
 
 /**
  * Unit tests for {@link ListRegistrarsCommand}.
@@ -26,5 +43,64 @@ class ListRegistrarsCommandTest extends ListObjectsCommandTestCase<ListRegistrar
   @Override
   final String getTaskPath() {
     return ListRegistrarsAction.PATH;
+  }
+
+  @Test
+  void testRun_fingerprintOnly() throws Exception {
+    runCommand("--fingerprint_only");
+    verify(connection)
+        .sendPostRequest(
+            eq(getTaskPath()),
+            eq(ImmutableMap.of(FINGERPRINT_ONLY_PARAM, true)),
+            eq(MediaType.PLAIN_TEXT_UTF_8),
+            eq(new byte[0]));
+  }
+
+  @Test
+  void testRun_fingerprintOnlyWithOtherParameters() throws Exception {
+    runCommand(
+        "--fingerprint_only",
+        "--fields=clientCertificateHash,allowedEppClientCertificateHostnames",
+        "--header=true",
+        "--full_field_names");
+    verify(connection)
+        .sendPostRequest(
+            eq(getTaskPath()),
+            eq(
+                ImmutableMap.of(
+                    FIELDS_PARAM,
+                    "clientCertificateHash,allowedEppClientCertificateHostnames",
+                    PRINT_HEADER_ROW_PARAM,
+                    true,
+                    FULL_FIELD_NAMES_PARAM,
+                    true,
+                    FINGERPRINT_ONLY_PARAM,
+                    true)),
+            eq(MediaType.PLAIN_TEXT_UTF_8),
+            eq(new byte[0]));
+  }
+
+  @Test
+  @MockitoSettings(strictness = Strictness.LENIENT)
+  void testRun_fingerprintOnly_printsReturnedLines() throws Exception {
+    doReturn(
+            JSON_SAFETY_PREFIX
+                + "{\"status\":\"success\",\"lines\":[\"NewRegistrar\",\"TheRegistrar\"]}")
+        .when(connection)
+        .sendPostRequest(
+            eq(getTaskPath()),
+            eq(ImmutableMap.of(FINGERPRINT_ONLY_PARAM, true)),
+            eq(MediaType.PLAIN_TEXT_UTF_8),
+            eq(new byte[0]));
+    runCommand("--fingerprint_only");
+    assertStdoutIs("NewRegistrar\nTheRegistrar\n");
+  }
+
+  @Test
+  @MockitoSettings(strictness = Strictness.LENIENT)
+  void testFailure_fingerprintOnlyWithValue() {
+    assertThrows(ParameterException.class, () -> runCommand("--fingerprint_only=true"));
+    assertThrows(ParameterException.class, () -> runCommand("--fingerprint_only=false"));
+    verifyNoInteractions(connection);
   }
 }

@@ -14,15 +14,31 @@
 
 package google.registry.tools;
 
+import static google.registry.tools.server.ListRegistrarsAction.FINGERPRINT_ONLY_PARAM;
+
+import com.beust.jcommander.Parameter;
 import com.beust.jcommander.Parameters;
+import com.google.common.collect.ImmutableMap;
 import google.registry.tools.server.ListRegistrarsAction;
 
 /** Command to list all registrars. */
 @Parameters(separators = " =", commandDescription = "List all registrars.")
 final class ListRegistrarsCommand extends ListObjectsCommand {
 
+  @Parameter(
+      names = "--fingerprint_only",
+      description =
+          "Whether to list only registrars with a pinned client certificate (primary or failover)"
+              + " and no allowed EPP client certificate hostnames")
+  private boolean fingerprintOnly = false;
+
   @Override
   String getCommandPath() {
     return ListRegistrarsAction.PATH;
+  }
+
+  @Override
+  ImmutableMap<String, Object> getParameterMap() {
+    return fingerprintOnly ? ImmutableMap.of(FINGERPRINT_ONLY_PARAM, true) : ImmutableMap.of();
   }
 }
